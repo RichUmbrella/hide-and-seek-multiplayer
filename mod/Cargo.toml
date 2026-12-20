@@ -1,0 +1,13 @@
+[package]
+name = "hns-mp"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "XAPOFX1_5"
+crate-type = ["cdylib"]
+
+[dependencies]
+hns-net = { path = "../net" }
+postcard = { version = "1", features = ["use-std"] }
+serde = { version = "1", features = ["derive"] }

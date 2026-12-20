@@ -1,0 +1,4 @@
+# Windows cross-compiler, so no system packages are needed on the host.
+FROM registry.fedoraproject.org/fedora:45
+RUN dnf -y install rust cargo gcc mingw64-gcc mingw64-winpthreads-static rust-std-static-x86_64-pc-windows-gnu && dnf clean all
+WORKDIR /src

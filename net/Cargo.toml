@@ -1,0 +1,11 @@
+[package]
+name = "hns-net"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+blake3 = "1.8.9"
+iroh = "1.7.0"
+postcard = { version = "1.2.0", features = ["use-std"] }
+serde = { version = "1.0.230", features = ["derive"] }
+tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "sync", "time"] }
