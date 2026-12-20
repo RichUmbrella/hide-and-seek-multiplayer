@@ -57,7 +57,7 @@ If something goes wrong, keep `hns-mp.log` from both PCs. It is next to the game
 
 ## Known limits
 
-- Tested with two copies on one Linux PC only. Not tested: two internet connections, Windows, 3 or 4 players, a controller in the mod's menus.
+- Tested with two copies on one Linux PC only. Not tested: Windows, 3 or 4 players, a controller in the mod's menus.
 - Chapters 3 to 5 load but their goals are untested. Chapter 5 has no basket, and its ending is not specially shared.
 - Cutscenes play in each player's own game and may not start at the same moment.
 - Two players grabbing one item at the same instant: the lower player number keeps it.
