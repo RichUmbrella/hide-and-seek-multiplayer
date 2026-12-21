@@ -2,9 +2,11 @@
 #![cfg(windows)]
 #![allow(non_snake_case)]
 mod brother;
+mod chase;
 mod dev;
 mod json;
 mod menu;
+mod minigame;
 mod play;
 mod puppet;
 mod saves;

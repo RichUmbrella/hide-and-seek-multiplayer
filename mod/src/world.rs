@@ -235,6 +235,18 @@ impl World {
         } else { self.wrong = Some(inside) }
     }
 
+    /// The goal items (the toys that go in the basket): how many are found, in the basket or carried, and where the rest are.
+    /// Every stage names its toys differently (BasketToy, CashToy, BasketHumanToy, BrainToy); some stages have two baskets.
+    pub unsafe fn goals(&self) -> Option<(usize, Vec<V3>)> {
+        let toys: Vec<&Ent> = self.ents.values().filter(|e| { let c = e.obj.class().name(); c.contains("Toy") && c.starts_with("BP_") } || e.base.fields.iter().any(|(k, _)| k == "InSocket")).collect();
+        if toys.is_empty() { return None }
+        let baskets: Vec<V3> = self.ents.values().filter(|e| e.obj.is_a("BP_LaundryBasket_C")).map(|b| b.base.pos).collect();
+        let at = |e: &Ent| e.obj.call("K2_GetActorLocation", &[]).and_then(|mut r| r.out::<V3>("ReturnValue")).unwrap_or(e.base.pos);
+        let found = |e: &Ent| e.held.is_some() || carried(e.mode) || e.obj.get::<u8>("InSocket").unwrap_or(0) != 0 || baskets.iter().any(|b| dist(at(e), *b) < 300.0);
+        let loose = toys.iter().filter(|e| !found(e)).map(|e| at(e)).collect();
+        Some((toys.iter().filter(|e| found(e)).count(), loose))
+    }
+
     unsafe fn all(&self, me: u8) -> Msg { Msg::All(self.ents.values().map(|e| e.carried(me)).collect()) }
 
     pub unsafe fn hear(&mut self, from: u8, host: bool, me: u8, m: Msg) {

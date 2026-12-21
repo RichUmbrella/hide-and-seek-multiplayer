@@ -9,7 +9,10 @@ Online co-op for up to 4 players in **Hello Neighbor: Hide and Seek** (Epic Game
 - **See each other,** animated, with name tags and whatever they are holding.
 - **Saves for the whole group.** Everyone gets their items and position back.
 - **Drop out and come back** with the same code.
-- **Pick a character** in the lobby: the girl, Nicky, teen Nicky or the Neighbor. Only the look changes, never your size or speed.
+- **Pick a character** in the lobby: the girl, Nicky, teen Nicky or the Neighbor. Only the look changes, never your size or speed; looking down shows your character's own body.
+- **Mark a spot** with the middle mouse button: everyone sees it through walls for 8 seconds, with your name and the distance. In Brother vs Sister only the sisters see each other's marks.
+- **Hints** (host's choice in the lobby): after 2 minutes without finding anything, every item still to find flashes through walls, with its distance and a ding.
+- **Chase music volume** in the game's own Settings > GAME.
 - **Brother vs Sister:** one random player is the brother and hunts the others. Each sister has lives (the host picks how many); a catch sends her back to the start. The sisters win by finishing the stage, the brother by catching everyone. The brother waits 10 seconds at the start, lives and roles show at the top of the screen, and a sister who is out watches the others (Left/Right to switch).
 
 | | |

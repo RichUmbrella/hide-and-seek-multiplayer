@@ -1,5 +1,5 @@
 //! Runs a multiplayer session: sends our pose, shows everyone else.
-use crate::{brother::{self, Brother}, log, ui, puppet::{self, Pose, Puppet}, saves::{self, Record, Save}, ue, world::{self, To}};
+use crate::{brother::{self, Brother}, log, ui, puppet::{self, Pose, Puppet, V3}, saves::{self, Record, Save}, ue::{self, raw}, world::{self, To}};
 use hns_net::{Event, Member, Session};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, time::{Duration, Instant}};
@@ -27,6 +27,8 @@ enum Pkt { Pose { seq: u32, world: String, pose: Pose, brother: bool, look: u8 }
     AskSave,
     /// Brother vs Sister: the brother's game says he caught this player.
     Caught(u8),
+    /// This player marked a spot with the middle mouse button.
+    Mark(V3),
 }
 
 /// Chosen by the host. `playing` means everyone belongs in the stage, so a late or returning player catches up.
@@ -39,7 +41,9 @@ pub struct Settings { pub stage: u8, pub limit: u8, pub friendly: bool, pub play
     /// Brother vs Sister: one player is the brother, the rest are sisters with `lives` each.
     pub versus: bool, pub lives: u8, pub hunter: u8, pub left: [u8; 4],
     /// How the last Brother vs Sister round ended.
-    pub result: Outcome }
+    pub result: Outcome,
+    /// After a while with no goal item found, everyone is briefly shown where the rest are.
+    pub hints: bool }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Outcome { None, Brother, Sisters }
@@ -91,8 +95,17 @@ pub struct Play {
     hit: Option<Instant>, watch: Option<(ue::Obj, u8)>,
     /// For tests with two games, where the only sister going out ends the round: spectate anyway.
     pub test_watch: bool,
+    /// For tests: hints after this many seconds, not two minutes.
+    pub test_hint: Option<u64>,
     /// When this player's round began here.
     round: Option<Instant>,
+    /// Each player's latest mark, and when it was made.
+    marks: HashMap<u8, (V3, Instant)>,
+    /// Goal items found so far and when that last went up; the hint on screen, with when it began.
+    found: (usize, Instant), hint: Option<(Instant, Vec<V3>)>,
+    /// This player's first-person body, for characters the game's own body cannot be.
+    fp: Option<Puppet>, fp_tried: Option<Instant>,
+    dog: crate::minigame::Dog,
 }
 
 impl Play {
@@ -100,10 +113,11 @@ impl Play {
         let now = Instant::now();
         Play { net, host, me: 0, roster: vec![], code: code.into(), state: State::Connecting, over: None,
             settings: Settings { stage: 1, limit: hns_net::MAX_PLAYERS as u8, friendly: false, playing: false, save: None,
-                epoch: 0, versus: false, lives: 3, hunter: 0, left: [0; 4], result: Outcome::None },
+                epoch: 0, versus: false, lives: 3, hunter: 0, left: [0; 4], result: Outcome::None, hints: false },
             load: None, known: vec![], ids: HashMap::new(), id: saves::my_id(), restore: None, told: false, place: None, owed: vec![], asked: None, stage: world::World::new(), brother: Brother::default(), brother_sent: now,
             opening: None, arrived: false, normal_brother: None, remotes: HashMap::new(), world: (0, String::new()), seq: 0, sent: now, last: now,
-            entered: None, next: None, look: 0, worn: (0, 0), spawn: None, my_left: 0, caught: HashMap::new(), benched: now, hit: None, watch: None, test_watch: false, round: None }
+            entered: None, next: None, look: 0, worn: (0, 0), spawn: None, my_left: 0, caught: HashMap::new(), benched: now, hit: None, watch: None, test_watch: false, round: None,
+            marks: HashMap::new(), found: (0, now), hint: None, fp: None, fp_tried: None, dog: Default::default(), test_hint: None }
     }
 
     /// Host only: applies new settings and tells everyone.
@@ -277,6 +291,10 @@ impl Play {
         let here = |r: &&Remote| r.world == self.world.1 && r.seen.elapsed() < Duration::from_secs(5);
         let others: Vec<(u8, Pose, Option<puppet::V3>)> = self.remotes.iter().filter(|(_, r)| here(r)).map(|(s, r)| (*s, r.puppet.as_ref().map_or(r.pose, |p| p.shown()), r.puppet.as_ref().and_then(|p| p.hand()))).collect();
         let me = puppet::local_pose().map(|p| p.feet);
+        if let Some(at) = me {
+            let players: Vec<(u8, puppet::V3)> = std::iter::once((self.me, at)).chain(others.iter().map(|(s, p, _)| (*s, p.feet))).collect();
+            self.dog.tick(self.me, &players);
+        }
         for (to, m) in self.stage.tick(self.me, self.host, me, &others, dt) {
             let b = postcard::to_stdvec(&Pkt::World(m)).unwrap();
             match to { To::All => self.net.send(b), To::Host => self.net.send_to(0, b), To::One(s) => self.net.send_to(s, b), To::Fast => self.net.send_fast(b) }
@@ -393,7 +411,10 @@ impl Play {
             self.stage = world::World::new();
             self.brother.forget();
             self.world = (id, name.clone());
-            (self.spawn, self.watch) = (None, None);
+            (self.spawn, self.watch, self.fp, self.fp_tried, self.hint) = (None, None, None, None, None);
+            self.marks.clear();
+            self.dog = Default::default();
+            self.found = (0, Instant::now());
             let was = std::mem::replace(&mut self.arrived, false);
             if was && self.opening.is_none() && self.settings.playing { self.moved_by_game(&name) }
         }
@@ -421,6 +442,7 @@ impl Play {
                     // Only onwards, and only from the stage we are in: two players finishing together count once.
                     Ok(Pkt::Next(s)) if self.host && self.settings.playing && s <= 5 && s == self.settings.stage + 1 => if self.settings.versus { self.finish(Outcome::Sisters) } else { self.go(s) },
                     Ok(Pkt::Caught(slot)) if self.host && from == self.settings.hunter => self.catch(slot),
+                    Ok(Pkt::Mark(at)) if at.iter().all(|f| f.is_finite()) && self.sees_marks_of(from) => { self.marks.insert(from, (at, Instant::now())); sound(PING); }
                     Ok(Pkt::Restore(r)) if from == 0 && !self.host => (self.restore, self.told) = (r, true),
                     Ok(Pkt::SaveNow(s)) if from == 0 && !self.host => if self.arrived && self.owed.len() < 8 { self.owed.push(s); saves::autosave() },
                     Ok(Pkt::Hello { id }) if self.host => { self.ids.insert(from, id); if self.settings.playing { self.tell(from) } }
@@ -475,7 +497,8 @@ impl Play {
             let m = self.roster.iter().find(|m| m.slot == *slot && m.connected);
             // A sister out of lives is spectating, and gone from the stage for everyone else.
             let out = versus && *slot != s.hunter && s.left.get(*slot as usize) == Some(&0);
-            let show = r.world == self.world.1 && *slot != self.me && r.seen.elapsed() < Duration::from_secs(5) && !out;
+            // Only in a stage: in the menu everyone's camera stands on the same spot, so a body there would be drawn around the viewer.
+            let show = r.world == self.world.1 && self.world.1.starts_with("Set") && *slot != self.me && r.seen.elapsed() < Duration::from_secs(5) && !out;
             let look = if versus && *slot == s.hunter { puppet::BROTHER } else { r.look };
             // A new look needs a new body.
             if r.puppet.as_ref().is_some_and(|p| p.ch != look) { if let Some(p) = r.puppet.take() { p.destroy() } r.tried = None }
@@ -500,12 +523,94 @@ impl Play {
                 _ => if let Some(p) = r.puppet.take() { p.destroy() },
             }
         }
-        // This player's own body, which only the chosen sister characters change.
-        let own = if versus && self.me == s.hunter { 0 } else { self.look };
+        // This player's own body: the game's, wearing the chosen character, or one of ours for other skeletons.
+        let own = if versus && self.me == s.hunter { puppet::BROTHER } else { self.look };
         if let Some(p) = puppet::local_player().filter(|p| (p.0, own) != self.worn) { self.worn = (p.0, own); puppet::wear(own) }
+        if self.fp.as_ref().is_some_and(|p| p.ch != own) { if let Some(p) = self.fp.take() { p.destroy() } self.fp_tried = None }
+        if puppet::walks(own) && self.world.1.starts_with("Set") && self.watch.is_none() {
+            if self.fp.is_none() && self.fp_tried.is_none_or(|t| t.elapsed() > Duration::from_secs(5)) {
+                self.fp_tried = Some(Instant::now());
+                self.fp = Puppet::first_person(own);
+            }
+            if let Some(p) = &mut self.fp { p.follow_me(dt) }
+        } else if let Some(p) = self.fp.take() { p.destroy() }
         if self.arrived && versus { self.versus() } else { ui::hud(""); ui::watch(false) }
         if self.arrived && self.place.is_none() { self.share_stage(dt) }
+        self.marks_and_hints();
         true
+    }
+}
+
+/// How long a mark stays, and how long without finding anything before a hint, and how long a hint shows.
+const MARK_FOR: Duration = Duration::from_secs(8);
+const HINT_AFTER: Duration = Duration::from_secs(120);
+const HINT_FOR: Duration = Duration::from_secs(3);
+/// Each player's mark colour, by player number.
+const COLORS: [[f32; 4]; 4] = [[0.3, 0.85, 1.0, 1.0], [1.0, 0.6, 0.2, 1.0], [0.45, 1.0, 0.35, 1.0], [1.0, 0.45, 0.85, 1.0]];
+const HINT_COLOR: [f32; 4] = [1.0, 0.9, 0.25, 1.0];
+/// Played for a mark or a hint.
+const PING: &str = "/Game/Sounds/Maps/Supermarket/supermarket_notification_1_Cue.supermarket_notification_1_Cue";
+
+unsafe fn sound(path: &str) {
+    let (Some(g), Some(w)) = (ue::find("/Script/Engine.Default__GameplayStatics"), ue::world()) else { return };
+    let Some(s) = ue::load("/Script/Engine.SoundBase", path) else { log("no ping sound"); return };
+    g.call("PlaySound2D", &[("WorldContextObject", raw(&w.0)), ("Sound", raw(&s.0)), ("VolumeMultiplier", raw(&1f32)), ("PitchMultiplier", raw(&1f32))]);
+}
+
+/// The spot in the middle of the screen, where the camera looks, up to 50 metres away.
+unsafe fn aim() -> Option<V3> {
+    let (at, rot) = puppet::camera()?;
+    let (p, y) = (rot[0].to_radians(), rot[1].to_radians());
+    let end = [at[0] + 5000.0 * p.cos() * y.cos(), at[1] + 5000.0 * p.cos() * y.sin(), at[2] + 5000.0 * p.sin()];
+    let me = puppet::local_player()?;
+    let lib = ue::find("/Script/Engine.Default__KismetSystemLibrary")?;
+    let mut r = lib.call("LineTraceSingle", &[("WorldContextObject", raw(&me.0)), ("Start", raw(&at)), ("End", raw(&end)),
+        ("TraceChannel", &[0]), ("bTraceComplex", &[0]), ("bIgnoreSelf", &[1])])?;
+    if r.out::<u8>("ReturnValue")? == 0 { return None }
+    let hit: [u8; 0x88] = r.out("OutHit")?;
+    let off = ue::find("/Script/Engine.HitResult")?.field("ImpactPoint")?;
+    let v: V3 = *(hit[off..].as_ptr() as *const V3);
+    v.iter().all(|f| f.is_finite()).then_some(v)
+}
+
+impl Play {
+    /// Brother vs Sister: sisters see each other's marks; the brother's are his alone.
+    fn sees_marks_of(&self, from: u8) -> bool {
+        let s = self.settings;
+        !(s.versus && s.playing) || (from != s.hunter && self.me != s.hunter) || from == self.me
+    }
+
+    unsafe fn marks_and_hints(&mut self) {
+        if !self.arrived { return ui::marks(&[]) }
+        if ui::take_ping() && self.watch.is_none() {
+            if let Some(at) = aim() {
+                self.marks.insert(self.me, (at, Instant::now()));
+                sound(PING);
+                let s = self.settings;
+                if !(s.versus && s.playing && self.me == s.hunter) { self.net.send(postcard::to_stdvec(&Pkt::Mark(at)).unwrap()) }
+            }
+        }
+        self.marks.retain(|_, (_, t)| t.elapsed() < MARK_FOR);
+        // Hints: every goal item that turns up restarts the wait.
+        if let Some((found, loose)) = self.settings.hints.then(|| self.stage.goals()).flatten() {
+            if found != self.found.0 { self.found = (found, Instant::now()) }
+            if self.found.1.elapsed() >= self.test_hint.map_or(HINT_AFTER, Duration::from_secs) && !loose.is_empty() {
+                self.found.1 = Instant::now();
+                self.hint = Some((Instant::now(), loose));
+                sound(PING);
+                log("hint shown");
+            }
+        }
+        if self.hint.as_ref().is_some_and(|(t, _)| t.elapsed() >= HINT_FOR) { self.hint = None }
+        let eye = puppet::camera().map_or([0.0; 3], |c| c.0);
+        let metres = |at: V3| ((0..3).map(|i| (at[i] - eye[i]).powi(2)).sum::<f32>().sqrt() / 100.0).round();
+        let mut list = vec![];
+        for (slot, (at, _)) in &self.marks {
+            let name = self.roster.iter().find(|m| m.slot == *slot).map_or("?", |m| m.name.as_str());
+            list.push(ui::Mark { at: *at, text: format!("{name}  {}M", metres(*at)), color: COLORS[*slot as usize % 4] });
+        }
+        for at in self.hint.iter().flat_map(|h| &h.1) { list.push(ui::Mark { at: *at, text: format!("HINT  {}M", metres(*at)), color: HINT_COLOR }) }
+        ui::marks(&list);
     }
 }
 
@@ -520,6 +625,9 @@ impl Drop for Play {
             if let Some(b) = self.normal_brother { puppet::set_brother(b) }
             ui::hud("");
             ui::watch(false);
+            ui::marks(&[]);
+            if ue::world().map_or(0, |w| w.0) == self.world.0 { if let Some(p) = self.fp.take() { p.destroy() } }
+            puppet::wear(0);
         }
     }
 }

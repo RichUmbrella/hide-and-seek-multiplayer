@@ -39,6 +39,9 @@ pub const CHARS: [Char; 5] = [
 pub const CHOOSABLE: u8 = 4;
 pub const BROTHER: u8 = 4;
 
+/// Whether this character has its own animations, so cannot be the player's own body.
+pub fn walks(ch: u8) -> bool { CHARS.get(ch as usize).is_some_and(|c| c.walk.is_some()) }
+
 fn mesh_of(ch: u8, world: &str) -> &'static str {
     match CHARS.get(ch as usize).map(|c| c.mesh) { Some("") | None => model(world), Some(m) => m }
 }
@@ -61,6 +64,8 @@ pub unsafe fn wear(ch: u8) {
         Some(c) if c.walk.is_none() && !c.mesh.is_empty() => ue::load("/Script/Engine.SkeletalMesh", c.mesh).map_or(orig, |o| o.0),
         _ => orig,
     };
+    // Characters on another skeleton get a body of their own (`Puppet::first_person`), so the game's is hidden from this player's camera.
+    m.call("SetOwnerNoSee", &[("bNewOwnerNoSee", &[walks(ch) as u8])]);
     if want == 0 || m.get::<usize>("SkeletalMesh") == Some(want) { return }
     m.call("SetSkeletalMesh", &[("NewMesh", raw(&want)), ("bReinitPose", &[0])]);
     log(&format!("own body: {}", Obj(want).name()));
@@ -163,6 +168,47 @@ impl Puppet {
         let mut p = Puppet { body, mesh: c, tag, pose, anim: "", ch, speed: 0.0, head };
         p.update(pose, 1.0);
         Some(p)
+    }
+
+    /// This player's own body as a character the game's body cannot be: no name tag, no head in the camera's way,
+    /// and sized so its neck is at the camera.
+    pub unsafe fn first_person(ch: u8) -> Option<Puppet> {
+        let pose = local_pose()?;
+        let (eye, _) = camera()?;
+        let p = Puppet::new("", pose, ch)?;
+        p.tag.call("SetActorHiddenInGame", &[("bNewHidden", &[1])]);
+        // The game's own body already casts this player's shadow.
+        p.mesh.call("SetCastShadow", &[("NewCastShadow", &[0])]);
+        let n: i32 = p.mesh.call("GetNumBones", &[]).and_then(|mut r| r.out("ReturnValue")).unwrap_or(0);
+        let neck = (0..n).filter_map(|i| {
+            let b: u64 = p.mesh.call("GetBoneName", &[("BoneIndex", raw(&i))])?.out("ReturnValue")?;
+            let name = ue::name_text(b).to_ascii_lowercase();
+            (name.contains("head") || name.contains("neck")).then_some((b, name))
+        }).collect::<Vec<_>>();
+        // Models name their bones differently, and a head is not always below the neck, so every such bone goes.
+        let mut z = f32::MAX;
+        for (b, _) in &neck {
+            let h = p.mesh.call("GetSocketTransform", &[("InSocketName", raw(b)), ("TransformSpace", &[2])]).and_then(|mut r| r.out::<[f32; 12]>("ReturnValue")).map_or(f32::MAX, |t| t[6]);
+            z = z.min(h);
+            p.mesh.call("HideBoneByName", &[("BoneName", raw(b)), ("PhysBodyOption", &[0])]);
+        }
+        log(&format!("own body {}: hid {} bones, lowest at {z:.0}", CHARS[ch as usize].name, neck.len()));
+        if z > 10.0 && z < f32::MAX {
+            // The collar stands above the neck, so the neck goes well below the camera.
+            let scale = (eye[2] - pose.feet[2] - 28.0).max(30.0) / z;
+            p.body.call("SetActorScale3D", &[("NewScale3D", raw(&[scale; 3]))]);
+        }
+        Some(p)
+    }
+
+    /// Keeps this player's own body under the camera. Call every frame.
+    pub unsafe fn follow_me(&mut self, dt: f32) {
+        let Some(mut pose) = local_pose() else { return };
+        // A little behind the camera, as the game's own body is, so looking down shows the body rather than its inside.
+        let y = pose.yaw.to_radians();
+        pose.feet[0] -= 20.0 * y.cos();
+        pose.feet[1] -= 20.0 * y.sin();
+        self.update(pose, dt);
     }
 
     /// Changes the name tag.

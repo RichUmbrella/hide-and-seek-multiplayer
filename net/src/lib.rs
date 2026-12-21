@@ -14,7 +14,7 @@ use tokio::{sync::mpsc, time::timeout};
 pub const MAX_PLAYERS: usize = 4;
 /// How long a dropped player's slot is kept, and how long that player keeps retrying.
 pub const REJOIN: Duration = Duration::from_secs(60);
-const ALPN: &[u8] = b"hns-mp/3";
+const ALPN: &[u8] = b"hns-mp/4";
 const MAX_FRAME: usize = 8 << 20; // room for a player's save
 const ALPHABET: &[u8; 32] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; // no 0/O or 1/I
 

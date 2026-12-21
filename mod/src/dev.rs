@@ -104,7 +104,7 @@ pub unsafe fn tick(play: &mut Option<Play>, menu: &mut crate::menu::Menu) {
             },
             "hold" => if let Some(p) = puppet::local_player() { p.call("SelectInventoryObject", &[("NumSlot", &[a.parse().unwrap_or(0)])]); },
             // Every plain field of an object: fields NAME
-            "fields" => if let Some(o) = ue::objects().find(|o| o.is_a("Actor") && o.name() == a) {
+            "fields" => if let Some(o) = ue::objects().find(|o| o.name() == a && !o.name().starts_with("Default__")) {
                 for c in std::iter::once(o.class()) { for p in c.children() {
                     let (at, size) = (o.0 + *((p.0 + 0x44) as *const i32) as usize, *((p.0 + 0x34) as *const i32));
                     let v = match p.class().name().as_str() {
@@ -116,6 +116,95 @@ pub unsafe fn tick(play: &mut Option<Play>, menu: &mut crate::menu::Menu) {
                     };
                     log(&format!("  {} {} = {v}", p.class().name(), p.name()));
                 } }
+            },
+            // The player's own parts: what each draws and to whom.
+            "parts" => if let Some(pl) = puppet::local_player() {
+                for o in ue::objects().filter(|o| o.outer() == Some(pl) && o.is_a("SceneComponent")) {
+                    let mut flags = String::new();
+                    for c in std::iter::successors(Some(o.class()), |c| Obj(*((c.0 + 0x30) as *const usize)).0.ne(&0).then(|| Obj(*((c.0 + 0x30) as *const usize)))).take(8) {
+                        for p in c.children().filter(|p| p.class().name() == "BoolProperty") {
+                            let n = p.name();
+                            if !["bOwnerNoSee", "bOnlyOwnerSee", "bHiddenInGame", "bVisible", "bCastHiddenShadow", "CastShadow"].contains(&n.as_str()) { continue }
+                            let (off, mask) = (*((p.0 + 0x44) as *const i32) as usize + *((p.0 + 0x71) as *const u8) as usize, *((p.0 + 0x73) as *const u8));
+                            if *((o.0 + off) as *const u8) & mask != 0 { flags += &format!(" {n}") }
+                        }
+                    }
+                    let mesh = o.get::<usize>("SkeletalMesh").or(o.get::<usize>("StaticMesh")).filter(|m| *m != 0).map_or(String::new(), |m| Obj(m).name());
+                    let parent = o.get::<usize>("AttachParent").filter(|m| *m != 0).map_or(String::new(), |m| Obj(m).name());
+                    log(&format!("  {} {} <{parent}> {mesh} at {:?}{flags}", o.class().name(), o.name(), o.get::<[f32; 3]>("RelativeLocation")));
+                }
+            },
+            "hidden" => if let Some(m) = puppet::local_player().and_then(|p| p.get::<usize>("Mesh")).filter(|m| *m != 0).map(Obj) {
+                let n: i32 = m.call("GetNumBones", &[]).and_then(|mut r| r.out("ReturnValue")).unwrap_or(0);
+                let names: Vec<u64> = (0..n).filter_map(|i| m.call("GetBoneName", &[("BoneIndex", raw(&i))])?.out::<u64>("ReturnValue")).collect();
+                let hid: Vec<String> = names.iter().filter(|b| m.call("IsBoneHiddenByName", &[("BoneName", raw(*b))]).and_then(|mut r| r.out::<u8>("ReturnValue")) == Some(1)).map(|b| ue::name_text(*b)).collect();
+                log(&format!("  {n} bones, hidden: {hid:?}, socket {:?}", m.get::<u64>("AttachSocketName").map(|n| ue::name_text(n))));
+                for o in ue::objects().filter(|o| o.outer() == puppet::local_player() && o.is_a("SpringArmComponent")) { log(&format!("  arm socket {:?}", o.get::<u64>("AttachSocketName").map(|n| ue::name_text(n)))) }
+                let mats: i32 = m.call("GetNumMaterials", &[]).and_then(|mut r| r.out("ReturnValue")).unwrap_or(0);
+                for i in 0..mats { let x: usize = m.call("GetMaterial", &[("ElementIndex", raw(&i))]).and_then(|mut r| r.out("ReturnValue")).unwrap_or(0); log(&format!("  mat {i} {}", if x == 0 { "none".into() } else { Obj(x).name() })) }
+            },
+            "mats" => if let Some(m) = puppet::local_player().and_then(|p| p.get::<usize>("Mesh")).filter(|m| *m != 0).map(Obj) {
+                let sv = ue::find("/Script/Engine.ScalarParameterValue");
+                let size = sv.map_or(0, |s| *((s.0 + 0x40) as *const i32) as usize);
+                let vat = sv.and_then(|s| s.field("ParameterValue")).unwrap_or(0);
+                for i in 0..12i32 {
+                    let x: usize = m.call("GetMaterial", &[("ElementIndex", raw(&i))]).and_then(|mut r| r.out("ReturnValue")).unwrap_or(0);
+                    if x == 0 { break }
+                    let mut chain = Obj(x).name();
+                    let mut o = Obj(x);
+                    while let Some(p) = o.get::<usize>("Parent").filter(|p| *p != 0) { o = Obj(p); chain += &format!(" < {}", o.name()) }
+                    let mut params = String::new();
+                    if let Some(arr) = Obj(x).class().field("ScalarParameterValues") {
+                        let (data, n) = (*((x + arr) as *const usize), *((x + arr + 8) as *const i32));
+                        for k in 0..n as usize { let e = data + k * size; params += &format!(" {}={}", ue::name_text(*(e as *const u64)), *((e + vat) as *const f32)) }
+                    }
+                    log(&format!("  {i}: {chain} |{params}"));
+                }
+            },
+            "scaled" => if let Some(m) = puppet::local_player().and_then(|p| p.get::<usize>("Mesh")).filter(|m| *m != 0).map(Obj) {
+                let n: i32 = m.call("GetNumBones", &[]).and_then(|mut r| r.out("ReturnValue")).unwrap_or(0);
+                let mut out = vec![];
+                for i in 0..n {
+                    let Some(b) = m.call("GetBoneName", &[("BoneIndex", raw(&i))]).and_then(|mut r| r.out::<u64>("ReturnValue")) else { continue };
+                    let Some(t) = m.call("GetSocketTransform", &[("InSocketName", raw(&b)), ("TransformSpace", &[2])]).and_then(|mut r| r.out::<[f32; 12]>("ReturnValue")) else { continue };
+                    let name = ue::name_text(b);
+                    if t[8] < 0.5 || ["root", "DEF-spine", "DEF-thigh_L", "DEF-shin_L", "DEF-foot_L", "DEF-hand_L", "DEF-head", "ORG-spine"].contains(&name.as_str()) { out.push(format!("{name} {:.0},{:.0},{:.0} s{:.2}", t[4], t[5], t[6], t[8])) }
+                }
+                log(&format!("  {}", out.join(" | ")));
+            },
+            "fpinfo" => if let (Some(pl), Some((cam, rot))) = (puppet::local_player(), puppet::camera()) {
+                let m = Obj(pl.get::<usize>("Mesh").unwrap_or(0));
+                let at = |b: &str| { let w = crate::wide(b); let n: u64 = ue::find("/Script/Engine.Default__KismetStringLibrary").and_then(|l| l.call("Conv_StringToName", &[("InString", raw(&ue::FStr::new(&w)))])).and_then(|mut r| r.out("ReturnValue")).unwrap_or(0);
+                    m.call("GetSocketLocation", &[("InSocketName", raw(&n))]).and_then(|mut r| r.out::<[f32; 3]>("ReturnValue")).unwrap_or_default() };
+                log(&format!("  cam {cam:?} rot {rot:?} | spine {:?} pelvis {:?} handL {:?} footL {:?}", at("DEF-spine"), at("DEF-pelvis"), at("DEF-hand_L"), at("DEF-foot_L")));
+            },
+            // Moves the first-person camera forward from the head: camx 12 is the game's.
+            "camx" => for o in ue::objects().filter(|o| o.outer() == puppet::local_player() && o.is_a("CameraComponent")) {
+                let mut r: [f32; 3] = o.get("RelativeLocation").unwrap_or_default();
+                r[0] = a.parse().unwrap_or(12.0);
+                o.call("K2_SetRelativeLocation", &[("NewLocation", raw(&r)), ("bSweep", &[0]), ("bTeleport", &[1])]);
+            },
+            // Which entries of an array of objects: inarr OBJECT ARRAY
+            "inarr" => if let Some((o, f)) = a.split_once(' ') {
+                if let Some(o) = ue::objects().find(|x| x.name() == o) {
+                    let f: &'static str = Box::leak(f.to_string().into_boxed_str());
+                    let names: Vec<String> = ue::array(o, f).iter().map(|p| if *p == 0 { "none".into() } else { Obj(*p).name() }).collect();
+                    log(&format!("  {names:?}"));
+                }
+            },
+            "mclick" => if let Some(w) = crate::ui::window() { PostMessageW(w, 0x207, 0x10, 0); PostMessageW(w, 0x208, 0, 0); },
+            "hints" => if let Some(p) = play { let n: u64 = a.parse().unwrap_or(0); p.change(crate::play::Settings { hints: n > 0, ..p.settings }); p.test_hint = (n > 0).then_some(n) },
+            "dogat" => for o in ue::objects().filter(|o| o.class().name() == "BP_BasketToyPrairieDog_C" && !o.name().starts_with("Default__")) {
+                let at: Option<[f32; 3]> = o.call("K2_GetActorLocation", &[]).and_then(|mut r| r.out("ReturnValue"));
+                log(&format!("  dog at {at:?} hole {} dilation {:?}", o.get::<usize>("CurHoles").filter(|h| *h != 0).map_or("none".into(), |h| Obj(h).name()), o.get::<f32>("CustomTimeDilation")));
+            },
+            "quests" => for o in ue::objects().filter(|o| o.is_a("Actor") && !o.name().starts_with("Default__")) {
+                if let Some(q) = o.get::<u8>("Quest") { log(&format!("  {} {} quest {q}", o.class().name(), o.name())) }
+            },
+            "pitch" => if let Some(pc) = ue::find("/Script/Engine.Default__GameplayStatics").and_then(|g| g.call("GetPlayerController", &[("WorldContextObject", raw(&ue::world().map_or(0, |w| w.0))), ("PlayerIndex", raw(&0i32))])).and_then(|mut r| r.out::<usize>("ReturnValue")).filter(|p| *p != 0).map(Obj) {
+                let mut r: [f32; 3] = pc.get("ControlRotation").unwrap_or_default();
+                r[0] = a.parse().unwrap_or(0.0);
+                pc.call("SetControlRotation", &[("NewRotation", raw(&r))]);
             },
             "bones" => for m in ue::objects().filter(|o| o.is_a("SkeletalMeshComponent") && o.outer().is_some_and(|x| x.class().name() == "SkeletalMeshActor" && !x.name().starts_with("Default__"))) {
                 let n: i32 = m.call("GetNumBones", &[]).and_then(|mut r| r.out("ReturnValue")).unwrap_or(0);

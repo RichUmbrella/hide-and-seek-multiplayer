@@ -7,7 +7,7 @@ use std::{path::PathBuf, time::{Duration, Instant}};
 enum Screen { Closed, Name, Home, Join, Lobby, Stage, Load, Char }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Do { SaveName, EditName, Host, OpenJoin, Join, Close, Home, PickStage, Stage(u8), PickSave, Save(u16), Limit, Brother, Start, Leave, Lobby, PickChar, Char(u8), Mode, Lives }
+enum Do { SaveName, EditName, Host, OpenJoin, Join, Close, Home, PickStage, Stage(u8), PickSave, Save(u16), Limit, Brother, Start, Leave, Lobby, PickChar, Char(u8), Mode, Lives, Hints }
 
 /// `w` is missing for rows scrolled out of view.
 struct Button { w: Option<Obj>, act: Do, on: bool }
@@ -24,13 +24,16 @@ pub struct Menu {
     name: String, typed: String, note: (String, bool), joined: Option<Instant>, saves: Vec<Save>,
     /// The chosen character, and the one shown on the character screen.
     pub look: u8, preview: Option<Puppet>, spin: f32,
+    chase: crate::chase::Chase,
 }
 
 fn name_file() -> Option<PathBuf> { Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("HelloNeighbor/hns-mp-name.txt")) }
 fn look_file() -> Option<PathBuf> { Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("HelloNeighbor/hns-mp-character.txt")) }
 
 /// The game's own rows that would change the stage or load for this player alone.
-const STAGE_ROWS: [&str; 6] = ["BT_NewGame", "BT_Restart", "BT_RestartAct", "BT_SelectStage", "BT_SelectLevel", "BT_Stages"];
+/// The game's rows that change the stage. Their names are not their labels: BT_RestartAct says SELECT STAGE, and
+/// BT_Restart, which says I AM STUCK, is not one of them.
+const STAGE_ROWS: [&str; 5] = ["BT_NewGame", "BT_RestartAct", "BT_SelectStage", "BT_SelectLevel", "BT_Stages"];
 
 /// The game's own row spacing and text size.
 const ROW: f32 = 120.0;
@@ -42,7 +45,7 @@ impl Menu {
         let name = name_file().and_then(|f| std::fs::read_to_string(f).ok()).map(|n| clean_name(&n)).unwrap_or_default();
         let look = look_file().and_then(|f| std::fs::read_to_string(f).ok()).and_then(|s| s.trim().parse::<u8>().ok()).filter(|c| *c < CHOOSABLE).unwrap_or(0);
         Menu { at: None, looked: Instant::now(), screen: Screen::Closed, drawn: String::new(), buttons: vec![], sel: 0,
-            name, typed: String::new(), note: Default::default(), joined: None, saves: vec![], look, preview: None, spin: 0.0 }
+            name, typed: String::new(), note: Default::default(), joined: None, saves: vec![], look, preview: None, spin: 0.0, chase: crate::chase::Chase::new() }
     }
 
     /// The world is going away, and every widget with it.
@@ -58,11 +61,21 @@ impl Menu {
             }
         }
         if let Some(p) = play.as_mut() { p.look = self.look }
+        self.chase.tick(self.at.as_ref().filter(|a| on_screen(a.menu.obj)).map(|a| a.menu.obj));
         if let Some(a) = self.at.as_mut() {
             let key = play.as_ref().map(|p| (p.host, p.settings.versus));
-            if a.rows != Some(key) { a.rows = Some(key); rows(a, key) }
+            // The game refills its list of rows now and then, which would bring hidden rows back into the keyboard's path.
+            if a.rows != Some(key) || entries(a.menu.obj) != a.entries { a.rows = Some(key); rows(a, key) }
+            // The game allows I AM STUCK only at times; every player may use it whenever the menu is open.
+            if let Some(r) = a.menu.obj.get::<usize>("RestartObject").filter(|r| *r != 0).map(Obj) {
+                if r.get::<u8>("bCanRestart") == Some(0) {
+                    r.set("bCanRestart", 1u8);
+                    if let Some(t) = a.menu.obj.get::<usize>("TB_Restart").filter(|t| *t != 0) { ui::tint(Obj(t), "InColorAndOpacity", WHITE) }
+                }
+            }
         }
         let shown = self.at.as_ref().is_some_and(|a| on_screen(a.menu.obj));
+        ui::menu_shown(shown);
         let Some(a) = self.at.as_ref().filter(|_| shown) else {
             // Next time the menu opens it starts at the top.
             if self.screen != Screen::Closed && self.at.is_some() { self.show(Screen::Closed); self.draw(None) }
@@ -73,7 +86,7 @@ impl Menu {
 
         // Our row in the game's own list: the game moves the highlight, we act on it.
         let i = a.menu.obj.get::<i32>("SelectorMenuPause").unwrap_or(-1);
-        let on_entry = a.entries.get(i as usize) == Some(&a.entry.0);
+        let on_entry = entries(a.menu.obj).get(i as usize) == Some(&a.entry.0);
         ui::route(if self.screen != Screen::Closed { Keys::Ours } else if on_entry { Keys::EnterOnly } else { Keys::Game });
 
         for e in ui::take_input() {
@@ -191,6 +204,7 @@ impl Menu {
                     Do::Brother => s.friendly = !s.friendly,
                     Do::Mode if !s.playing => s.versus = !s.versus,
                     Do::Lives if !s.playing => s.lives = s.lives % 9 + 1,
+                    Do::Hints => s.hints = !s.hints,
                     _ => {}
                 }
                 p.change(s);
@@ -327,6 +341,7 @@ impl Menu {
                         b(&look, Do::PickChar),
                         (format!("MODE: {mode}"), Do::Mode, !s.playing),
                         if s.versus { (format!("SISTER LIVES: {}", s.lives), Do::Lives, !s.playing) } else { b(&format!("BROTHER: {brother}"), Do::Brother) },
+                        b(&format!("HINTS: {}", if s.hints { "ON" } else { "OFF" }), Do::Hints),
                         b(&format!("MAX PLAYERS: {}", s.limit), Do::Limit), b("LEAVE LOBBY", Do::Leave),
                     ]);
                 } else { rows(1030.0, &[b(&look, Do::PickChar), b("LEAVE LOBBY", Do::Leave)]) }
@@ -349,7 +364,7 @@ impl Menu {
                 c.text(x + 1000.0, 1540.0, "SETTINGS", TEXT, WHITE, 650.0);
                 let last = if s.versus { ("LIVES", s.lives.to_string()) } else { ("BROTHER", brother.into()) };
                 let mode = if s.versus { "VERSUS" } else { "CO-OP" };
-                for (i, (k, v)) in [("SAVE", save), ("STAGE", s.stage.to_string()), ("MODE", mode.into()), last].iter().enumerate() {
+                for (i, (k, v)) in [("SAVE", save), ("STAGE", s.stage.to_string()), ("MODE", mode.into()), last, ("HINTS", if s.hints { "ON" } else { "OFF" }.into())].iter().enumerate() {
                     let y = 1670.0 + i as f32 * ROW;
                     c.text(x + 1000.0, y + 12.0, k, SMALL, WHITE, 380.0);
                     c.text(x + 1420.0, y, v, TEXT, WHITE, 320.0);
@@ -438,11 +453,18 @@ unsafe fn rows(a: &mut Attached, key: Option<(bool, bool)>) {
     if key.is_some() && a.start { hide.push("BT_Continue") }
     if key.is_some_and(|(host, versus)| a.start || !host || versus) { hide.extend(STAGE_ROWS) }
     let mut gone = vec![];
-    for n in ["BT_Load", "BT_Continue"].into_iter().chain(STAGE_ROWS) {
+    for n in ["BT_Load", "BT_Continue", "BT_Restart"].into_iter().chain(STAGE_ROWS) {
         let Some(w) = a.menu.obj.get::<usize>(n).filter(|w| *w != 0).map(Obj) else { continue };
+        let hidden = hide.contains(&n);
         // Collapsed or visible.
-        w.call("SetVisibility", &[("InVisibility", &[if hide.contains(&n) { 1 } else { 0 }])]);
-        if hide.contains(&n) { gone.push(w.0) }
+        w.call("SetVisibility", &[("InVisibility", &[if hidden { 1 } else { 0 }])]);
+        // Each row has a gap after it, which must go with it.
+        if let Some(list) = w.call("GetParent", &[]).and_then(|mut r| r.out::<usize>("ReturnValue")).filter(|p| *p != 0).map(Obj) {
+            let i: i32 = list.call("GetChildIndex", &[("Content", raw(&w.0))]).and_then(|mut r| r.out("ReturnValue")).unwrap_or(-1);
+            let next = list.call("GetChildAt", &[("Index", raw(&(i + 1)))]).and_then(|mut r| r.out::<usize>("ReturnValue")).filter(|g| i >= 0 && *g != 0).map(Obj);
+            if let Some(g) = next.filter(|g| g.is_a("Spacer")) { g.call("SetVisibility", &[("InVisibility", &[if hidden { 1 } else { 4 }])]); }
+        }
+        if hidden { gone.push(w.0) }
     }
     let keep: Vec<usize> = a.all.iter().copied().filter(|w| !gone.contains(w)).collect();
     if ue::array_set(a.menu.obj, "ButtonsMenuPause", &keep).is_some() { a.entries = keep }
