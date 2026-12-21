@@ -12,7 +12,14 @@ pub enum Keys { Game, Ours, EnterOnly }
 thread_local! {
     static QUEUE: RefCell<Vec<Input>> = const { RefCell::new(Vec::new()) };
     static KEYS: Cell<Keys> = const { Cell::new(Keys::Game) };
+    static WATCH: Cell<bool> = const { Cell::new(false) };
+    static STEP: Cell<i32> = const { Cell::new(0) };
 }
+
+/// While spectating, Left and Right pick whom to watch and the game does not get them.
+pub fn watch(on: bool) { WATCH.set(on); if !on { STEP.set(0) } }
+/// Left and Right presses since the last call: -1 for each Left, +1 for each Right.
+pub fn take_step() -> i32 { STEP.replace(0) }
 static OLD_PROC: AtomicUsize = AtomicUsize::new(0);
 
 #[link(name = "user32")]
@@ -39,6 +46,10 @@ pub unsafe fn window() -> Option<usize> {
 unsafe extern "system" fn window_proc(w: usize, msg: u32, wp: usize, lp: isize) -> isize {
     let push = |i| QUEUE.with_borrow_mut(|q| q.push(i));
     let keys = KEYS.get();
+    if WATCH.get() && keys == Keys::Game && matches!(msg, 0x100 | 0x101) && matches!(wp, 0x25 | 0x27) {
+        if msg == 0x100 { STEP.set(STEP.get() + if wp == 0x25 { -1 } else { 1 }) }
+        return 0;
+    }
     let ours = match (msg, wp) {
         (0x100, 0x0D) if keys != Keys::Game => { push(Input::Enter); true }
         (0x101 | 0x102, 0x0D) if keys != Keys::Game => true,
@@ -187,4 +198,68 @@ pub unsafe fn screen_width() -> f32 {
     let size = || ue::find("/Script/UMG.Default__WidgetLayoutLibrary")?
         .call("GetViewportSize", &[("WorldContextObject", raw(&ue::world()?.0))])?.out::<[f32; 2]>("ReturnValue");
     size().filter(|s| s[1] > 0.0).map_or(5120.0, |s| 2880.0 * s[0] / s[1])
+}
+
+/// A line of text at the top of the screen during play, on the game's dark panel in its menu font.
+struct Hud { widget: ue::Handle, text: ue::Handle, shown: String, world: usize }
+thread_local! { static HUD: RefCell<Option<Hud>> = const { RefCell::new(None) } }
+
+/// Shows `s` at the top of the screen. Empty hides it.
+pub unsafe fn hud(s: &str) {
+    let world = ue::world().map_or(0, |w| w.0);
+    HUD.with_borrow_mut(|h| {
+        // Leaving a world takes every widget on screen with it, and the game also clears the screen now and then.
+        if h.as_ref().is_some_and(|h| h.world != world || !h.widget.alive() || !h.text.alive()) { *h = None }
+        if h.is_none() {
+            if s.is_empty() || world == 0 { return }
+            *h = make_hud(Obj(world));
+            if h.is_none() { log("no hud"); return }
+        }
+        let Some(h) = h.as_mut() else { return };
+        if !s.is_empty() && h.widget.obj.call("IsInViewport", &[]).and_then(|mut r| r.out::<u8>("ReturnValue")) == Some(0) {
+            h.widget.obj.call("AddToViewport", &[("ZOrder", raw(&5i32))]);
+        }
+        if h.shown == s { return }
+        h.shown = s.to_string();
+        if let Some(t) = ue::text(s) { h.text.obj.call("SetText", &[("InText", &t)]); }
+        // Collapsed, or shown without catching the mouse.
+        h.widget.obj.call("SetVisibility", &[("InVisibility", &[if s.is_empty() { 1 } else { 3 }])]);
+    })
+}
+
+unsafe fn make_hud(world: Obj) -> Option<Hud> {
+    // UserWidget itself cannot be made, so an engine widget that the game never uses or clears is made and given our contents.
+    let class = ue::find("/Script/LevelSequence.LevelSequenceBurnIn")?;
+    let pc: usize = ue::find("/Script/Engine.Default__GameplayStatics")?.call("GetPlayerController", &[("WorldContextObject", raw(&world.0)), ("PlayerIndex", raw(&0i32))])?.out("ReturnValue")?;
+    let w: usize = ue::find("/Script/UMG.Default__WidgetBlueprintLibrary")?
+        .call("Create", &[("WorldContextObject", raw(&world.0)), ("WidgetType", raw(&class.0)), ("OwningPlayer", raw(&pc))])?.out("ReturnValue")?;
+    if w == 0 { return None }
+    let w = Obj(w);
+    let tree = w.get::<usize>("WidgetTree").filter(|t| *t != 0).map(Obj)?;
+    let make = |c: &str| -> Option<Obj> {
+        let o: usize = ue::find("/Script/Engine.Default__GameplayStatics")?.call("SpawnObject", &[("ObjectClass", raw(&ue::find(c)?.0)), ("Outer", raw(&tree.0))])?.out("ReturnValue")?;
+        (o != 0).then_some(Obj(o))
+    };
+    let (canvas, panel, text) = (make("/Script/UMG.CanvasPanel")?, make("/Script/UMG.Border")?, make("/Script/UMG.TextBlock")?);
+    // The game's menu font, from any of its menus that exist.
+    let font = ue::objects().find(|o| o.name() == "TB_Settings" && o.class().name() == "TextBlock").and_then(|t| t.get::<Font>("Font"));
+    if let (Some(mut f), Some(at)) = (font, ue::find("/Script/SlateCore.SlateFontInfo").and_then(|s| s.field("Size"))) {
+        f[at..at + 4].copy_from_slice(&52i32.to_le_bytes());
+        text.call("SetFont", &[("InFontInfo", &f)]);
+    }
+    tint(text, "InColorAndOpacity", WHITE);
+    if let Some(t) = ue::load("/Script/Engine.Texture2D", "/Game/UMG/Images/Back2.Back2") { panel.call("SetBrushFromTexture", &[("Texture", raw(&t.0))]); }
+    panel.call("SetBrushColor", &[("InBrushColor", raw(&[1f32, 1.0, 1.0, 0.9]))]);
+    panel.call("SetPadding", &[("InPadding", raw(&[64f32, 18.0, 64.0, 18.0]))]);
+    panel.call("SetContent", &[("Content", raw(&text.0))]);
+    tree.set("RootWidget", canvas.0)?;
+    let slot: usize = canvas.call("AddChildToCanvas", &[("Content", raw(&panel.0))])?.out("ReturnValue")?;
+    if slot == 0 { return None }
+    let slot = Obj(slot);
+    slot.call("SetAnchors", &[("InAnchors", raw(&[0.5f32, 0.0, 0.5, 0.0]))]);
+    slot.call("SetAlignment", &[("InAlignment", raw(&[0.5f32, 0.0]))]);
+    slot.call("SetPosition", &[("InPosition", raw(&[0f32, 36.0]))]);
+    slot.call("SetAutoSize", &[("InbAutoSize", &[1])]);
+    w.call("AddToViewport", &[("ZOrder", raw(&5i32))]);
+    Some(Hud { widget: ue::Handle::new(w)?, text: ue::Handle::new(text)?, shown: String::new(), world: world.0 })
 }

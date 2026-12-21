@@ -54,7 +54,7 @@ impl App {
             Some(p) => saves::switch(if p.host { saves::Folder::Host } else { saves::Folder::Guest }),
             None => if ue::world().is_some_and(|w| w.name() == play::MENU) { saves::switch(saves::Folder::Single) },
         }
-        dev::tick(&mut self.play);
+        dev::tick(&mut self.play, &mut self.menu);
         if self.play.as_mut().is_some_and(|p| !p.tick()) {
             if let Some(why) = self.play.take().and_then(|mut p| p.over.take()) { self.menu.ended(why) }
         }

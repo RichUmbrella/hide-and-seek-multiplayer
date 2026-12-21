@@ -138,14 +138,19 @@ pub unsafe fn array(o: Obj, name: &'static str) -> Vec<usize> {
 #[derive(Clone, Copy)]
 struct Array(usize, i32, i32);
 
-/// Inserts `new` before `mark` in an array of object pointers, using the engine's allocator.
+/// Inserts `new` before `mark` in an array of object pointers.
 pub unsafe fn array_insert_before(o: Obj, name: &'static str, mark: Obj, new: Obj) -> Option<()> {
-    let old: Array = o.get(name)?;
     let mut v = array(o, name);
     v.insert(v.iter().position(|p| *p == mark.0)?, new.0);
+    array_set(o, name, &v)
+}
+
+/// Replaces an array of object pointers, using the engine's allocator.
+pub unsafe fn array_set(o: Obj, name: &'static str, v: &[usize]) -> Option<()> {
+    let old: Array = o.get(name)?;
     let malloc: unsafe extern "system" fn(usize, u32) -> *mut usize = std::mem::transmute(at(FMEMORY_MALLOC));
     let free: unsafe extern "system" fn(usize) = std::mem::transmute(at(FMEMORY_FREE));
-    let p = malloc(v.len() * 8, 0);
+    let p = malloc(v.len().max(1) * 8, 0);
     if p.is_null() { return None }
     p.copy_from_nonoverlapping(v.as_ptr(), v.len());
     o.set(name, Array(p as usize, v.len() as i32, v.len() as i32))?;

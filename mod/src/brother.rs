@@ -136,6 +136,14 @@ impl Brother {
     }
 }
 
+/// Brother vs Sister: keeps the game's own brother asleep, still and out of sight.
+pub unsafe fn bench(s: Obj) {
+    s.call("SetActorTickEnabled", &[("bEnabled", &[0])]);
+    if rd::<u8>(s.0 + FLAGS) & 2 == 0 { sleep(s, true) }
+    s.call("SetActorHiddenInGame", &[("bNewHidden", &[1])]);
+    s.call("SetActorEnableCollision", &[("bNewActorEnableCollision", &[0])]);
+}
+
 unsafe fn look(s: Obj) -> Option<Look> {
     let pos = s.call("K2_GetActorLocation", &[])?.out("ReturnValue")?;
     let rot: V3 = s.call("K2_GetActorRotation", &[])?.out("ReturnValue")?;

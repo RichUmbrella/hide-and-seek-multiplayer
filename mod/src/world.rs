@@ -30,6 +30,10 @@ const FREE: u8 = 0;
 const HAND: u8 = 4;
 const INVENTORY: u8 = 7;
 const NO_COLLISION: u8 = 8;
+const HOLD_NO_COLLISION: u8 = 9;
+const HOLD: u8 = 11;
+/// In a player's hands or pockets, including on the way there.
+fn carried(m: u8) -> bool { matches!(m, HAND | INVENTORY | HOLD_NO_COLLISION | HOLD) }
 // AFlatActor's function table
 const LOAD: usize = 0x610;
 const LOAD_POST: usize = 0x618;
@@ -51,9 +55,13 @@ struct Ent {
     /// Ignore our own changes until then: they are echoes of what we were sent.
     quiet: Instant,
     heard: u64, held: Option<u8>,
+    /// When this player last changed it, for example by picking it up. Others' older news must not undo that.
+    touched: Option<Instant>,
 }
 
-pub struct World { ents: HashMap<u32, Ent>, ptrs: HashMap<usize, u32>, pub ready: bool, since: Instant, asked: Option<Instant>, turn: usize, sent: Instant, born: u32, out: Vec<(To, Msg)> }
+pub struct World { ents: HashMap<u32, Ent>, ptrs: HashMap<usize, u32>, pub ready: bool, since: Instant, asked: Option<Instant>, turn: usize, sent: Instant, born: u32, out: Vec<(To, Msg)>,
+    /// The toy basket: when last checked, and a count that disagreed with the toys in it.
+    counted: Instant, wrong: Option<i32> }
 
 unsafe fn rd<T: Copy>(p: usize) -> T { (p as *const T).read_unaligned() }
 fn now() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64) }
@@ -108,14 +116,14 @@ unsafe fn list() -> Vec<Obj> {
 unsafe fn private(o: Obj) -> bool { let n = o.class().name(); n.strip_prefix("BP_Set").is_some_and(|r| r.starts_with(|c: char| c.is_ascii_digit())) }
 
 impl World {
-    pub fn new() -> World { let t = Instant::now(); World { ents: HashMap::new(), ptrs: HashMap::new(), ready: false, since: t, asked: None, turn: 0, sent: t, born: 0, out: vec![] } }
+    pub fn new() -> World { let t = Instant::now(); World { ents: HashMap::new(), ptrs: HashMap::new(), ready: false, since: t, asked: None, turn: 0, sent: t, born: 0, out: vec![], counted: t, wrong: None } }
 
     unsafe fn add(&mut self, id: u32, o: Obj, new: bool) -> Option<()> {
         let (base, quat) = look(id, o)?;
         let t = Instant::now();
         self.ptrs.insert(o.0, id);
         self.ents.insert(id, Ent { obj: o, name: o.name_id(), door: o.is_a("Door"), new: new.then_some(t), prev: base.pos, mode: base.mode, base, quat,
-            still: t, mine: false, driven: None, quiet: t, heard: 0, held: None });
+            still: t, mine: false, driven: None, quiet: t, heard: 0, held: None, touched: None });
         Some(())
     }
 
@@ -160,13 +168,15 @@ impl World {
             let m = mode(e.obj);
             if let Some(h) = e.held {
                 // In another player's hand.
-                if let (true, Some((_, p, hand))) = (e.base.mode == HAND, others.iter().find(|o| o.0 == h)) {
+                if let (true, Some((_, p, hand))) = (e.base.mode != INVENTORY, others.iter().find(|o| o.0 == h)) {
                     let (s, c) = p.yaw.to_radians().sin_cos();
                     let at = hand.unwrap_or([p.feet[0] + c * 45.0 - s * 22.0, p.feet[1] + s * 45.0 + c * 22.0, p.feet[2] + if p.crouch { 70.0 } else { 115.0 }]);
                     put(e.obj, at, [0.0, p.yaw, 0.0]);
                 }
                 continue;
             }
+            // Picked up here while someone else was moving it: ours now.
+            if carried(m) && !carried(e.mode) { e.driven = None }
             if let Some((seen, to, rot)) = e.driven {
                 if seen.elapsed() > Duration::from_secs(1) { e.driven = None; e.settle(); continue }
                 let k = 1.0 - (-dt * 18.0).exp();
@@ -176,7 +186,8 @@ impl World {
             }
             if dist(pos, e.prev) > 0.1 { e.still = t; e.prev = pos }
             if e.quiet > t { continue }
-            let carried = matches!(m, HAND | INVENTORY);
+            if m != e.mode && (carried(m) || carried(e.mode)) { e.touched = Some(t) }
+            let carried = carried(m);
             let near = at.is_some_and(|a| dist(a, pos) < 400.0);
             if m != e.mode || n % 15 == self.turn || (near && n % 3 == self.turn % 3) {
                 let Some((s, q)) = look(*id, e.obj) else { continue };
@@ -201,9 +212,27 @@ impl World {
                 self.out.push((To::All, Msg::State { at: now(), thing: e.carried(me) }));
             } else if e.mine && send { moves.push((*id, pos, rotator(quat))) }
         }
+        if self.counted.elapsed() > Duration::from_secs(2) { self.counted = t; self.check_basket() }
         // Few enough for one datagram.
         for m in moves.chunks(30) { self.out.push((To::Fast, Msg::Move { at: now(), things: m.to_vec() })) }
         std::mem::take(&mut self.out)
+    }
+
+    /// The basket counts toys as they go in, so a toy that arrived the wrong way can be missed in one game and
+    /// not another. Each game counts the toys that sit in it, and fixes the number if it stays wrong, so the
+    /// last toy ends the stage everywhere.
+    unsafe fn check_basket(&mut self) {
+        let Some(b) = self.ents.values().find(|e| e.obj.is_a("BP_LaundryBasket_C")) else { return };
+        let (o, at) = (b.obj, b.base.pos);
+        let Some(count) = o.get::<i32>("CountObjects") else { return };
+        let inside = self.ents.values().filter(|e| e.held.is_none() && dist(e.base.pos, at) < 300.0
+            && e.base.fields.iter().any(|(k, v)| k == "InSocket" && matches!(v, Val::Bool(true)))).count() as i32;
+        if inside == count { self.wrong = None; return }
+        if self.wrong == Some(inside) {
+            log(&format!("basket: count {count} but {inside} toys inside, fixed"));
+            o.set("CountObjects", inside);
+            self.wrong = None;
+        } else { self.wrong = Some(inside) }
     }
 
     unsafe fn all(&self, me: u8) -> Msg { Msg::All(self.ents.values().map(|e| e.carried(me)).collect()) }
@@ -214,14 +243,14 @@ impl World {
             Msg::All(things) if from == 0 && !host => {
                 let first = !std::mem::replace(&mut self.ready, true);
                 let keep: HashSet<u32> = things.iter().map(|t| t.id).collect();
-                let extra: Vec<u32> = self.ents.iter().filter(|(i, e)| !keep.contains(i) && !matches!(e.mode, HAND | INVENTORY)).map(|(i, _)| *i).collect();
+                let extra: Vec<u32> = self.ents.iter().filter(|(i, e)| !keep.contains(i) && !carried(e.mode)).map(|(i, _)| *i).collect();
                 log(&format!("world from host: {} objects, {} extra here", things.len(), extra.len()));
                 for id in extra { self.remove(id) }
                 let mut fixed = 0;
                 for t in things {
                     // What we carry is ours, unless somebody already has it.
                     if let Some(e) = self.ents.get(&t.id) {
-                        if matches!(e.mode, HAND | INVENTORY) && t.holder.is_none_or(|h| h == me) { continue }
+                        if carried(e.mode) && t.holder.is_none_or(|h| h == me) { continue }
                         if t.holder.is_none() && e.held.is_none() && e.mode == t.mode && same(&e.base.fields, &t.fields) && dist(e.base.pos, t.pos) < 3.0 { continue }
                     }
                     fixed += 1;
@@ -229,13 +258,13 @@ impl World {
                 }
                 log(&format!("world: {fixed} objects changed to match"));
                 if first {
-                    for e in self.ents.values().filter(|e| matches!(e.mode, HAND | INVENTORY)) { self.out.push((To::All, Msg::State { at: now(), thing: e.carried(me) })) }
+                    for e in self.ents.values().filter(|e| carried(e.mode)) { self.out.push((To::All, Msg::State { at: now(), thing: e.carried(me) })) }
                 }
             }
             Msg::State { at, thing } if self.ready => self.apply(from, me, at, thing, false),
             Msg::Move { at, things } if self.ready => for (id, pos, rot) in things {
                 let Some(e) = self.ents.get_mut(&id) else { continue };
-                if at <= e.heard || e.held.is_some() || matches!(e.mode, HAND | INVENTORY) || !pos.iter().chain(&rot).all(|f| f.is_finite()) { continue }
+                if at <= e.heard || e.held.is_some() || carried(e.mode) || e.recent() || !pos.iter().chain(&rot).all(|f| f.is_finite()) { continue }
                 // Two games moving the same thing: the lower player number wins.
                 if e.mine { if from > me { continue } e.mine = false }
                 e.driven = Some((Instant::now(), pos, rot));
@@ -248,7 +277,7 @@ impl World {
     unsafe fn remove(&mut self, id: u32) {
         let Some(e) = self.ents.remove(&id) else { return };
         self.ptrs.remove(&e.obj.0);
-        if matches!(e.mode, HAND | INVENTORY) { drop_item(e.obj) }
+        if carried(e.mode) { drop_item(e.obj) }
         e.obj.call("K2_DestroyActor", &[]);
     }
 
@@ -274,7 +303,9 @@ impl World {
         }
         let e = self.ents.get_mut(&t.id).unwrap();
         if e.held.is_some_and(|h| h != from && from != 0) && !all { return }
-        if matches!(e.mode, HAND | INVENTORY) {
+        // We are in the middle of changing it, so this is older than what we are about to send.
+        if holder.is_none() && !all && e.recent() { return }
+        if carried(e.mode) {
             // Two players took it at the same moment: the lower number keeps it.
             if holder.is_none_or(|h| h > me) { return }
             drop_item(e.obj);
@@ -282,7 +313,7 @@ impl World {
         (e.heard, e.mine, e.driven) = (at, false, None);
         if let Some(h) = holder {
             if e.held.is_none() { e.obj.call("SetActorEnableCollision", &[("bNewActorEnableCollision", &[0])]); set_mode(e.obj, NO_COLLISION); }
-            e.obj.call("SetActorHiddenInGame", &[("bNewHidden", &[(t.mode != HAND) as u8])]);
+            e.obj.call("SetActorHiddenInGame", &[("bNewHidden", &[(t.mode == INVENTORY) as u8])]);
             (e.held, e.base.mode, e.mode) = (Some(h), t.mode, NO_COLLISION);
             return;
         }
@@ -312,12 +343,14 @@ impl World {
         e.settle();
     }
 
-    /// Host: somebody left, so what they carried drops where they stood.
-    pub unsafe fn left(&mut self, slot: u8) {
+    /// Host: somebody left, so what they carried drops where they stood, if we know.
+    pub unsafe fn left(&mut self, slot: u8, at: Option<V3>) {
         let ids: Vec<u32> = self.ents.iter().filter(|(_, e)| e.held == Some(slot)).map(|(i, _)| *i).collect();
-        for id in ids {
+        for (k, id) in ids.into_iter().enumerate() {
             let Some((mut t, _)) = look(id, self.ents[&id].obj) else { continue };
             t.mode = FREE;
+            // Pocketed things are still where they were picked up. A little apart, so they do not land in each other.
+            if let Some(a) = at { t.pos = [a[0] + 25.0 * (k % 3) as f32, a[1] + 25.0 * (k / 3) as f32, a[2] + 60.0] }
             self.apply(0, u8::MAX, now(), t.clone(), false);
             self.out.push((To::All, Msg::State { at: now(), thing: t }));
         }
@@ -336,6 +369,7 @@ impl World {
 }
 
 impl Ent {
+    fn recent(&self) -> bool { self.touched.is_some_and(|t| t.elapsed() < Duration::from_millis(1500)) }
     /// What this object is like right now is what everyone agrees on.
     unsafe fn settle(&mut self) {
         if let Some((b, q)) = look(self.base.id, self.obj) { (self.prev, self.mode, self.base, self.quat) = (b.pos, b.mode, b, q) }
@@ -343,7 +377,7 @@ impl Ent {
     }
     fn carried(&self, me: u8) -> Thing {
         let mut t = self.base.clone();
-        t.holder = self.held.or(matches!(t.mode, HAND | INVENTORY).then_some(me));
+        t.holder = self.held.or(carried(t.mode).then_some(me));
         t
     }
 }

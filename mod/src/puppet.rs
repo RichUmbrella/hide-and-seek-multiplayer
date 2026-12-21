@@ -13,7 +13,58 @@ pub struct Pose { pub feet: V3, pub yaw: f32, pub blend: [f32; 2], pub crouch: b
 #[derive(Clone, Copy)]
 struct Transform { rot: [f32; 4], pos: [f32; 4], scale: [f32; 4] }
 
-pub struct Puppet { body: Obj, mesh: Obj, tag: Obj, pose: Pose, anim: &'static str }
+pub struct Puppet { body: Obj, mesh: Obj, tag: Obj, pose: Pose, anim: &'static str, pub ch: u8, speed: f32,
+    /// Where the name tag goes, above the feet: just over the top of this model.
+    head: f32 }
+
+/// A body to show a player as. Without `walk` it shares the player's skeleton, so it uses the player's own
+/// movement animations and can also be this player's first-person body. `size` is relative to the player,
+/// whom the game draws at 0.7; `tag` is the model's height before scaling.
+pub struct Char { pub name: &'static str, mesh: &'static str, size: f32, tag: f32, walk: Option<[&'static str; 3]> }
+pub const CHARS: [Char; 5] = [
+    Char { name: "GIRL", mesh: "", size: 1.0, tag: 225.0, walk: None },
+    Char { name: "NICKY", mesh: "/Game/Player/PlayerChild/SkeletalMesh/player_kid.player_kid", size: 1.0, tag: 225.0, walk: None },
+    Char { name: "TEEN NICKY", mesh: "/Game/Player/PlayerChild/child_marginal/player_teen_marginal.player_teen_marginal", size: 1.1, tag: 225.0, walk: None },
+    Char { name: "NEIGHBOR", mesh: "/Game/Sosed/Animations/neighbour_lowpoly.neighbour_lowpoly", size: 1.43, tag: 205.0, walk: Some([
+        "/Game/Sosed/Animations/neighbour_lowpoly_Anim_rig_Idle.neighbour_lowpoly_Anim_rig_Idle",
+        "/Game/Sosed/Animations/neighbour_lowpoly_Anim_rig_Walking.neighbour_lowpoly_Anim_rig_Walking",
+        "/Game/Sosed/Animations/neighbour_lowpoly_Anim_rig_training_run.neighbour_lowpoly_Anim_rig_training_run"]) },
+    // Not for choosing: the brother in Brother vs Sister.
+    Char { name: "BROTHER", mesh: "/Game/Animations/HS/gameplay/set1/son/SonTiger_rig.SonTiger_rig", size: 1.43, tag: 130.0, walk: Some([
+        "/Game/Animations/HS/gameplay/set1/son/boy_tiger_idle_Anim.boy_tiger_idle_Anim",
+        "/Game/Animations/HS/gameplay/set1/son/boy_tiger_walk_Anim.boy_tiger_walk_Anim",
+        "/Game/Animations/HS/gameplay/set1/son/boy_tiger_run_Anim.boy_tiger_run_Anim"]) },
+];
+/// How many of CHARS players can choose.
+pub const CHOOSABLE: u8 = 4;
+pub const BROTHER: u8 = 4;
+
+fn mesh_of(ch: u8, world: &str) -> &'static str {
+    match CHARS.get(ch as usize).map(|c| c.mesh) { Some("") | None => model(world), Some(m) => m }
+}
+
+/// The game draws the player at this scale, to make the world look big. Not read from the player: just after a
+/// stage loads the player is still at 1.
+const PLAYER_SCALE: f32 = 0.7;
+
+thread_local! { static OWN: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) } }
+
+/// Shows this player's own first-person body as a character, if it shares the player's skeleton. Only the
+/// model changes: the capsule, camera and speed are the game's.
+pub unsafe fn wear(ch: u8) {
+    let Some(p) = local_player() else { return };
+    let Some(m) = p.get::<usize>("Mesh").filter(|m| *m != 0).map(Obj) else { return };
+    let (who, orig) = OWN.get();
+    let orig = if who == p.0 { orig } else { m.get::<usize>("SkeletalMesh").unwrap_or(0) };
+    OWN.set((p.0, orig));
+    let want = match CHARS.get(ch as usize) {
+        Some(c) if c.walk.is_none() && !c.mesh.is_empty() => ue::load("/Script/Engine.SkeletalMesh", c.mesh).map_or(orig, |o| o.0),
+        _ => orig,
+    };
+    if want == 0 || m.get::<usize>("SkeletalMesh") == Some(want) { return }
+    m.call("SetSkeletalMesh", &[("NewMesh", raw(&want)), ("bReinitPose", &[0])]);
+    log(&format!("own body: {}", Obj(want).name()));
+}
 
 unsafe fn statics() -> Option<Obj> { ue::find("/Script/Engine.Default__GameplayStatics") }
 
@@ -81,8 +132,9 @@ fn model(world: &str) -> &'static str {
 }
 
 impl Puppet {
-    pub unsafe fn new(name: &str, pose: Pose) -> Option<Puppet> {
-        let mesh = ue::load("/Script/Engine.SkeletalMesh", model(&ue::world()?.name())).or_else(|| { log("no player model"); None })?;
+    pub unsafe fn new(name: &str, pose: Pose, ch: u8) -> Option<Puppet> {
+        let ch = if (ch as usize) < CHARS.len() { ch } else { 0 };
+        let mesh = ue::load("/Script/Engine.SkeletalMesh", mesh_of(ch, &ue::world()?.name())).or_else(|| { log("no player model"); None })?;
         let name = crate::wide(name);
         let text: [u8; 24] = ue::find("/Script/Engine.Default__KismetTextLibrary")?
             .call("Conv_StringToText", &[("InString", raw(&ue::FStr::new(&name)))])?.out("ReturnValue")?;
@@ -90,15 +142,34 @@ impl Puppet {
         let c = Obj(body.get("SkeletalMeshComponent")?);
         c.call("SetSkeletalMesh", &[("NewMesh", raw(&mesh.0)), ("bReinitPose", &[1])])?;
         body.call("SetActorEnableCollision", &[("bNewActorEnableCollision", &[0])]);
+        // The game draws the player smaller than the models are made, so others must be too.
+        let size = PLAYER_SCALE * CHARS[ch as usize].size;
+        body.call("SetActorScale3D", &[("NewScale3D", raw(&[size; 3]))]);
 
         let tag = spawn("/Script/Engine.TextRenderActor", "TextRender", pose.feet)?;
         let t = Obj(tag.get("TextRender")?);
         t.call("K2_SetText", &[("Value", &text)]);
         t.call("SetHorizontalAlignment", &[("Value", &[1])]); // centre
         t.call("SetWorldSize", &[("Value", raw(&18f32))]);
-        let mut p = Puppet { body, mesh: c, tag, pose, anim: "" };
+        t.call("SetVerticalAlignment", &[("Value", &[2])]); // the bottom of the text on the point
+        // Every model is shaped differently, so measure it: its highest bone, standing, plus room for the top of the head, hair or hood above that bone.
+        let top = (0..c.call("GetNumBones", &[]).and_then(|mut r| r.out::<i32>("ReturnValue")).unwrap_or(0)).filter_map(|i| {
+            let n: u64 = c.call("GetBoneName", &[("BoneIndex", raw(&i))])?.out("ReturnValue")?;
+            // In the model's own space, which does not wait for the new scale to arrive.
+            c.call("GetSocketTransform", &[("InSocketName", raw(&n)), ("TransformSpace", &[2])])?.out::<[f32; 12]>("ReturnValue").map(|t| t[6] * size)
+        }).fold(0f32, f32::max);
+        let head = if top > 20.0 { top + 75.0 * size } else { CHARS[ch as usize].tag * size };
+        log(&format!("body {}: top bone {top:.0}, tag at {head:.0}", CHARS[ch as usize].name));
+        let mut p = Puppet { body, mesh: c, tag, pose, anim: "", ch, speed: 0.0, head };
         p.update(pose, 1.0);
         Some(p)
+    }
+
+    /// Changes the name tag.
+    pub unsafe fn rename(&self, name: &str) {
+        let name = crate::wide(name);
+        let Some(text) = ue::find("/Script/Engine.Default__KismetTextLibrary").and_then(|l| l.call("Conv_StringToText", &[("InString", raw(&ue::FStr::new(&name)))])).and_then(|mut r| r.out::<[u8; 24]>("ReturnValue")) else { return };
+        if let Some(t) = self.tag.get::<usize>("TextRender").filter(|t| *t != 0) { Obj(t).call("K2_SetText", &[("Value", &text)]); }
     }
 
     /// Glides towards `to`. Call every frame.
@@ -106,16 +177,23 @@ impl Puppet {
         let k = 1.0 - (-dt * 15.0).exp();
         let far = (0..3).any(|i| (to.feet[i] - self.pose.feet[i]).abs() > 500.0);
         let mix = |a: f32, b: f32| if far { b } else { a + (b - a) * k };
+        let was = self.pose.feet;
         for i in 0..3 { self.pose.feet[i] = mix(self.pose.feet[i], to.feet[i]) }
         for i in 0..2 { self.pose.blend[i] = mix(self.pose.blend[i], to.blend[i]) }
         let turn = (to.yaw - self.pose.yaw + 180.0).rem_euclid(360.0) - 180.0; // the short way round
         self.pose.yaw += turn * if far { 1.0 } else { k };
+        if !far && dt > 0.0 {
+            let v = ((self.pose.feet[0] - was[0]).powi(2) + (self.pose.feet[1] - was[1]).powi(2)).sqrt() / dt;
+            self.speed += (v - self.speed) * (1.0 - (-dt * 5.0).exp());
+        }
 
         (self.pose.crouch, self.pose.jump) = (to.crouch, to.jump);
 
-        let want = match (to.jump, to.crouch) {
-            (true, _) => "/Game/Player/hands/player_body_Anim_rig_jump_cycle.player_body_Anim_rig_jump_cycle",
-            (_, true) => "/Game/Player/CrouchBlendSpace.CrouchBlendSpace",
+        let c = &CHARS[self.ch as usize];
+        let want = match (c.walk, to.jump, to.crouch) {
+            (Some(w), _, _) => w[if self.speed < 30.0 { 0 } else if self.speed < 280.0 { 1 } else { 2 }],
+            (None, true, _) => "/Game/Player/hands/player_body_Anim_rig_jump_cycle.player_body_Anim_rig_jump_cycle",
+            (None, _, true) => "/Game/Player/CrouchBlendSpace.CrouchBlendSpace",
             _ => "/Game/Player/MovementBlendSpace.MovementBlendSpace",
         };
         if want != self.anim {
@@ -124,7 +202,7 @@ impl Puppet {
                 self.mesh.call("PlayAnimation", &[("NewAnimToPlay", raw(&a.0)), ("bLooping", &[1])]);
             } else { log(&format!("missing animation {want}")) }
         }
-        if !to.jump {
+        if !to.jump && c.walk.is_none() {
             if let Some(a) = self.mesh.get::<usize>("AnimScriptInstance").filter(|a| *a != 0) {
                 Obj(a).call("SetBlendSpaceInput", &[("InBlendInput", raw(&[self.pose.blend[0], self.pose.blend[1], 0.0]))]);
             }
@@ -132,7 +210,8 @@ impl Puppet {
         // Character meshes face 90 degrees off their actor.
         place(self.body, self.pose.feet, [0.0, self.pose.yaw - 90.0, 0.0]);
         let f = self.pose.feet;
-        let head = [f[0], f[1], f[2] + if to.crouch { 150.0 } else { 215.0 }];
+        let h = self.head;
+        let head = [f[0], f[1], f[2] + if to.crouch { h * 0.7 } else { h }];
         place(self.tag, head, [0.0, yaw_to_camera(head).unwrap_or(0.0), 0.0]);
     }
 
@@ -164,6 +243,21 @@ impl Puppet {
 
 unsafe fn place(a: Obj, pos: V3, rot: V3) {
     a.call("K2_SetActorLocationAndRotation", &[("NewLocation", raw(&pos)), ("NewRotation", raw(&rot)), ("bTeleport", &[1])]);
+}
+
+/// A camera that follows behind a body, for spectating.
+pub unsafe fn follow_cam(cam: Option<Obj>, target: Pose) -> Option<Obj> {
+    let c = match cam { Some(c) => c, None => spawn_class(ue::find("/Script/Engine.CameraActor")?, target.feet)? };
+    let (s, co) = target.yaw.to_radians().sin_cos();
+    place(c, [target.feet[0] - co * 260.0, target.feet[1] - s * 260.0, target.feet[2] + 200.0], [-22.0, target.yaw, 0.0]);
+    Some(c)
+}
+
+/// Where the camera is and which way it looks.
+pub unsafe fn camera() -> Option<(V3, V3)> {
+    let m: usize = statics()?.call("GetPlayerCameraManager", &[("WorldContextObject", raw(&ue::world()?.0))])?.out("ReturnValue")?;
+    if m == 0 { return None }
+    Some((Obj(m).call("GetCameraLocation", &[])?.out("ReturnValue")?, Obj(m).call("GetCameraRotation", &[])?.out("ReturnValue")?))
 }
 
 unsafe fn yaw_to_camera(from: V3) -> Option<f32> {

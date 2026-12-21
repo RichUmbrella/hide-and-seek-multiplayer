@@ -9,6 +9,8 @@ Online co-op for up to 4 players in **Hello Neighbor: Hide and Seek** (Epic Game
 - **See each other,** animated, with name tags and whatever they are holding.
 - **Saves for the whole group.** Everyone gets their items and position back.
 - **Drop out and come back** with the same code.
+- **Pick a character** in the lobby: the girl, Nicky, teen Nicky or the Neighbor. Only the look changes, never your size or speed.
+- **Brother vs Sister:** one random player is the brother and hunts the others. Each sister has lives (the host picks how many); a catch sends her back to the start. The sisters win by finishing the stage, the brother by catching everyone. The brother waits 10 seconds at the start, lives and roles show at the top of the screen, and a sister who is out watches the others (Left/Right to switch).
 
 | | |
 |---|---|
@@ -23,15 +25,23 @@ This is an unofficial fan mod, not made or supported by the game's developers or
 
 Everyone needs the Epic version of the game and the same version of the mod. Start the game once before installing, then close it and its launcher.
 
-**Linux:** run `hide-and-seek-multiplayer-linux.sh` from the [latest release](https://github.com/RichUmbrella/hide-and-seek-multiplayer/releases/latest). The mod is inside it.
+The same command installs the mod, or updates it to the latest version.
+
+**Linux:** paste this in a terminal:
 
 ```bash
-sh hide-and-seek-multiplayer-linux.sh
+curl -fLo /tmp/hns-mp.sh https://github.com/RichUmbrella/hide-and-seek-multiplayer/releases/latest/download/hide-and-seek-multiplayer-linux.sh && sh /tmp/hns-mp.sh
 ```
 
 It looks for the game in your home folder and on other drives, and tells Wine or Proton to use the mod. If it cannot find the game, add the game's folder at the end. Add `--uninstall` to remove the mod. It does not need sudo, and keeps a copy of the Wine settings it changes (`user.reg.before-hns-mp`).
 
-**Windows:** copy `XAPOFX1_5.dll` into `HelloNeighbor\Binaries\Win64` in the game's folder, next to the Shipping exe. Delete it to uninstall. Windows may warn about it, because it is not signed.
+**Windows:** paste this in PowerShell:
+
+```powershell
+irm https://github.com/RichUmbrella/hide-and-seek-multiplayer/releases/latest/download/install-windows.ps1 | iex
+```
+
+It finds the game through the Epic launcher and puts `XAPOFX1_5.dll` next to the game's exe. To remove it, run `$env:HNS_UNINSTALL = 1` first, then the same command. You can also copy `XAPOFX1_5.dll` from the release into `HelloNeighbor\Binaries\Win64` by hand. Windows may warn about it, because it is not signed.
 
 Then start the game: MULTIPLAYER is in the main menu. Single-player saves are not touched.
 
@@ -41,6 +51,7 @@ Then start the game: MULTIPLAYER is in the main menu. Single-player saves are no
 - Items: what somebody carries is gone for the others, and shows in their hand when they hold it. It drops if they leave.
 - The brother: run by the game of the nearest player, and copied to everyone else.
 - Goals: toys in the basket count for everyone, whoever brings them. When one player finishes a chapter, everybody moves on.
+- The stage: when the host picks a stage or a save (MULTIPLAYER in the pause menu, or the game's own stage rows), everyone goes there together.
 
 ## Two-player test
 
@@ -59,6 +70,7 @@ If something goes wrong, keep `hns-mp.log` from both PCs. It is next to the game
 
 - Tested with two copies on one Linux PC only. Not tested: Windows, 3 or 4 players, a controller in the mod's menus.
 - Chapters 3 to 5 load but their goals are untested. Chapter 5 has no basket, and its ending is not specially shared.
+- Characters: the Neighbor shows as himself to others, but your own first-person body only changes for the girl and the Nickys (the Neighbor's skeleton does not fit the player's animations).
 - Cutscenes play in each player's own game and may not start at the same moment.
 - Two players grabbing one item at the same instant: the lower player number keeps it.
 - Works only with the game build it was made for. After a game update the mod turns itself off.
@@ -71,7 +83,7 @@ If something goes wrong, keep `hns-mp.log` from both PCs. It is next to the game
 - `<save>.players` holds each player's own save (items, powers, world) and exact position.
 - Players are matched by a random number kept on their PC (`hns-mp-id.txt`), not by name. A new PC, or deleting that file, makes you a new player.
 - Someone who is not in the save starts the stage from the beginning.
-- The LOAD, NEW GAME and SELECT STAGE rows in the pause menu are single-player ones: during a session they only affect whoever uses them. Go back to the lobby to load for everyone.
+- During a session the game's own LOAD row is hidden; the host loads for everyone through MULTIPLAYER > LOAD SAVE, which works mid-game too. Joiners also lose NEW GAME and RESTART ACT, since only the host picks the stage.
 
 ## Build it yourself
 

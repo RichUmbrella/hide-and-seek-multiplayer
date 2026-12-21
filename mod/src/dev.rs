@@ -19,7 +19,7 @@ pub fn frame(ours: Duration) {
 
 static FRAME: AtomicU32 = AtomicU32::new(0);
 
-pub unsafe fn tick(play: &mut Option<Play>) {
+pub unsafe fn tick(play: &mut Option<Play>, menu: &mut crate::menu::Menu) {
     if let Some((until, dir, crouch, jump)) = DRIVE.get() {
         if Instant::now() < until { puppet::drive(dir, crouch, jump) } else { DRIVE.set(None) }
     }
@@ -131,6 +131,34 @@ pub unsafe fn tick(play: &mut Option<Play>) {
                 if let Some(o) = ue::objects().find(|o| o.is_a("Door") && o.name() == n) { o.call("SetDoorState", &[("State", &[s.parse().unwrap_or(3)]), ("Force", raw(&o.get::<f32>("m_fDefaultForce").unwrap_or(0.0)))]); }
             },
             "leave" => *play = None,
+            // Character, as chosen in the lobby: look N
+            "look" => menu.look = a.parse().unwrap_or(0).min(puppet::CHOOSABLE - 1),
+            // Host, mid-game: everyone to another stage: go N. Brother vs Sister on: versus LIVES
+            "go" => if let Some(p) = play { p.go(a.parse().unwrap_or(1).clamp(1, 5)) },
+            "hud" => crate::ui::hud(a),
+            "watch" => if let Some(p) = play { p.test_watch = a == "1" },
+            "versus" => if let Some(p) = play { let l = a.parse().unwrap_or(0); p.change(crate::play::Settings { versus: l > 0, lives: l.max(1), ..p.settings }) },
+            // Sizes of the local player and camera; a mesh's skeleton and bounds: mesh PATH
+            "size" => if let Some(p) = puppet::local_player() {
+                let cap = Obj(p.get::<usize>("CapsuleComponent").unwrap_or(0));
+                let half: f32 = cap.call("GetScaledCapsuleHalfHeight", &[]).and_then(|mut r| r.out("ReturnValue")).unwrap_or(0.0);
+                let sc: [f32; 3] = p.call("GetActorScale3D", &[]).and_then(|mut r| r.out("ReturnValue")).unwrap_or_default();
+                let m = Obj(p.get::<usize>("Mesh").unwrap_or(0));
+                let ms: [f32; 3] = m.call("K2_GetComponentScale", &[]).and_then(|mut r| r.out("ReturnValue")).unwrap_or_default();
+                let mesh = m.get::<usize>("SkeletalMesh").filter(|x| *x != 0).map_or("none".into(), |x| Obj(x).name());
+                let cam: usize = ue::find("/Script/Engine.Default__GameplayStatics").and_then(|g| g.call("GetPlayerCameraManager", &[("WorldContextObject", raw(&ue::world().unwrap().0)), ("PlayerIndex", raw(&0i32))])).and_then(|mut r| r.out("ReturnValue")).unwrap_or(0);
+                let c: [f32; 3] = if cam == 0 { [0.0; 3] } else { Obj(cam).call("GetCameraLocation", &[]).and_then(|mut r| r.out("ReturnValue")).unwrap_or_default() };
+                log(&format!("  half {half} scale {sc:?} mesh {mesh} meshscale {ms:?} pose {:?} camera {c:?}", puppet::local_pose().map(|p| p.feet)));
+            },
+            "mesh" => match ue::load("/Script/Engine.SkeletalMesh", a) {
+                Some(m) => {
+                    let sk = m.get::<usize>("Skeleton").filter(|x| *x != 0).map_or("none".into(), |x| Obj(x).name());
+                    let b: [f32; 7] = m.call("GetBounds", &[]).and_then(|mut r| r.out("ReturnValue")).unwrap_or_default();
+                    let ib: [f32; 7] = m.call("GetImportedBounds", &[]).and_then(|mut r| r.out("ReturnValue")).unwrap_or_default();
+                    log(&format!("  {a}: skeleton {sk} bounds {b:?} imported {ib:?}"));
+                }
+                None => log(&format!("  {a}: not found")),
+            },
             _ => log("unknown command"),
         }
     }

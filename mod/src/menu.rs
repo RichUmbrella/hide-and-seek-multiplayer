@@ -1,28 +1,36 @@
 //! The multiplayer screens, opened from a MULTIPLAYER entry in the game's own menus.
-use crate::{log, play::{Play, State}, saves::{self, Save}, ue::{self, raw, Obj}, ui::{self, *}};
+use crate::{log, play::{Outcome, Play, State}, puppet::{self, Puppet, CHARS, CHOOSABLE}, saves::{self, Save}, ue::{self, raw, Obj}, ui::{self, *}};
 use hns_net::{clean_name, normalize, Session, MAX_PLAYERS};
 use std::{path::PathBuf, time::{Duration, Instant}};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Screen { Closed, Name, Home, Join, Lobby, Stage, Load }
+enum Screen { Closed, Name, Home, Join, Lobby, Stage, Load, Char }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Do { SaveName, EditName, Host, OpenJoin, Join, Close, Home, PickStage, Stage(u8), PickSave, Save(u16), Limit, Brother, Start, Leave, Lobby }
+enum Do { SaveName, EditName, Host, OpenJoin, Join, Close, Home, PickStage, Stage(u8), PickSave, Save(u16), Limit, Brother, Start, Leave, Lobby, PickChar, Char(u8), Mode, Lives }
 
 /// `w` is missing for rows scrolled out of view.
 struct Button { w: Option<Obj>, act: Do, on: bool }
 
 /// The game menu we are attached to.
 struct Attached { menu: ue::Handle, main: Obj, entry: Obj, entries: Vec<usize>, look: Look, canvas: Canvas,
+    /// The main menu rather than the pause menu; every row of the game's list, ours included; which rows are hidden for.
+    start: bool, all: Vec<usize>, rows: Option<Option<(bool, bool)>>,
     /// The colour the game draws its menu panel with, which makes it see-through.
     panel: [f32; 4] }
 
 pub struct Menu {
     at: Option<Attached>, looked: Instant, screen: Screen, drawn: String, buttons: Vec<Button>, sel: usize,
     name: String, typed: String, note: (String, bool), joined: Option<Instant>, saves: Vec<Save>,
+    /// The chosen character, and the one shown on the character screen.
+    pub look: u8, preview: Option<Puppet>, spin: f32,
 }
 
 fn name_file() -> Option<PathBuf> { Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("HelloNeighbor/hns-mp-name.txt")) }
+fn look_file() -> Option<PathBuf> { Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("HelloNeighbor/hns-mp-character.txt")) }
+
+/// The game's own rows that would change the stage or load for this player alone.
+const STAGE_ROWS: [&str; 6] = ["BT_NewGame", "BT_Restart", "BT_RestartAct", "BT_SelectStage", "BT_SelectLevel", "BT_Stages"];
 
 /// The game's own row spacing and text size.
 const ROW: f32 = 120.0;
@@ -32,12 +40,13 @@ const SMALL: i32 = 36;
 impl Menu {
     pub fn new() -> Self {
         let name = name_file().and_then(|f| std::fs::read_to_string(f).ok()).map(|n| clean_name(&n)).unwrap_or_default();
+        let look = look_file().and_then(|f| std::fs::read_to_string(f).ok()).and_then(|s| s.trim().parse::<u8>().ok()).filter(|c| *c < CHOOSABLE).unwrap_or(0);
         Menu { at: None, looked: Instant::now(), screen: Screen::Closed, drawn: String::new(), buttons: vec![], sel: 0,
-            name, typed: String::new(), note: Default::default(), joined: None, saves: vec![] }
+            name, typed: String::new(), note: Default::default(), joined: None, saves: vec![], look, preview: None, spin: 0.0 }
     }
 
     /// The world is going away, and every widget with it.
-    pub fn forget(&mut self) { self.at = None; self.screen = Screen::Closed; self.drawn.clear(); self.buttons.clear(); }
+    pub fn forget(&mut self) { self.at = None; self.screen = Screen::Closed; self.drawn.clear(); self.buttons.clear(); self.preview = None }
 
     pub unsafe fn tick(&mut self, play: &mut Option<Play>) {
         if self.at.as_ref().is_some_and(|a| !a.menu.alive()) { log("menu gone"); self.forget() }
@@ -48,10 +57,16 @@ impl Menu {
                 if let Some(p) = play.as_ref() { if !p.settings.playing { self.screen = Screen::Lobby } } else if self.name.is_empty() { self.open_name() } else if !self.note.0.is_empty() { self.screen = Screen::Home }
             }
         }
+        if let Some(p) = play.as_mut() { p.look = self.look }
+        if let Some(a) = self.at.as_mut() {
+            let key = play.as_ref().map(|p| (p.host, p.settings.versus));
+            if a.rows != Some(key) { a.rows = Some(key); rows(a, key) }
+        }
         let shown = self.at.as_ref().is_some_and(|a| on_screen(a.menu.obj));
         let Some(a) = self.at.as_ref().filter(|_| shown) else {
             // Next time the menu opens it starts at the top.
             if self.screen != Screen::Closed && self.at.is_some() { self.show(Screen::Closed); self.draw(None) }
+            self.show_preview(None);
             if ui::hooked() { ui::take_input(); ui::route(Keys::Game) }
             return;
         };
@@ -76,6 +91,22 @@ impl Menu {
             if matches!(self.screen, Screen::Lobby | Screen::Stage | Screen::Load) { self.show(Screen::Home) }
         }
         self.draw(play.as_ref());
+        let pick = (self.screen == Screen::Char).then(|| match self.buttons.get(self.sel).map(|b| b.act) { Some(Do::Char(c)) => c, _ => self.look });
+        self.show_preview(pick);
+    }
+
+    /// The character screen shows the highlighted character, turning, beside the menu.
+    unsafe fn show_preview(&mut self, ch: Option<u8>) {
+        if self.preview.as_ref().map(|p| p.ch) != ch { if let Some(p) = self.preview.take() { p.destroy() } }
+        let (Some(ch), Some((cam, rot))) = (ch, puppet::camera()) else { return };
+        let (s, c) = rot[1].to_radians().sin_cos();
+        let feet = [cam[0] + c * 400.0 - s * 130.0, cam[1] + s * 400.0 + c * 130.0, cam[2] - 140.0];
+        self.spin = (self.spin + 0.6) % 360.0;
+        let pose = puppet::Pose { feet, yaw: rot[1] + 180.0 + self.spin, ..Default::default() };
+        match &mut self.preview {
+            Some(p) => p.update(pose, 1.0),
+            None => self.preview = Puppet::new("", pose, ch),
+        }
     }
 
     /// The session ended by itself, for this reason.
@@ -95,7 +126,7 @@ impl Menu {
             }
             Input::Enter => if let Some(b) = self.buttons.get(self.sel).filter(|b| b.on) { let a = b.act; self.act(a, play) },
             Input::Back => {
-                let a = match self.screen { Screen::Name | Screen::Join => Do::Home, Screen::Stage | Screen::Load => Do::Lobby, _ => Do::Close };
+                let a = match self.screen { Screen::Name | Screen::Join => Do::Home, Screen::Stage | Screen::Load | Screen::Char => Do::Lobby, _ => Do::Close };
                 self.act(a, play)
             }
             Input::Erase => { self.typed.pop(); }
@@ -131,11 +162,26 @@ impl Menu {
             Do::PickStage => { self.show(Screen::Stage); self.sel = play.as_ref().map_or(0, |p| p.settings.stage as usize - 1) }
             Do::PickSave => { self.saves = saves::list(); self.show(Screen::Load) }
             Do::Lobby => self.show(Screen::Lobby),
+            Do::PickChar => { self.show(Screen::Char); self.sel = self.look as usize }
+            Do::Char(c) => {
+                self.look = c;
+                if let Some(f) = look_file() { if let Err(e) = std::fs::write(f, c.to_string()) { log(&format!("could not save the character: {e}")) } }
+                self.show(Screen::Lobby)
+            }
             _ => if let Some(p) = play.as_mut().filter(|p| p.host) {
                 let mut s = p.settings;
                 match a {
-                    Do::Stage(n) => { p.choose(None); p.change(crate::play::Settings { stage: n, ..p.settings }); return self.show(Screen::Lobby) }
-                    Do::Save(i) => { if let Some(s) = self.saves.get(i as usize) { p.choose(Some(s)) } return self.show(Screen::Lobby) }
+                    // Mid-game these take everyone there at once.
+                    Do::Stage(n) => {
+                        if p.settings.playing { p.go(n); return self.show(Screen::Closed) }
+                        p.choose(None); p.change(crate::play::Settings { stage: n, ..p.settings }); return self.show(Screen::Lobby)
+                    }
+                    Do::Save(i) => {
+                        let Some(s) = self.saves.get(i as usize) else { return self.show(Screen::Lobby) };
+                        p.choose(Some(s));
+                        if p.settings.playing { p.start(); return self.show(Screen::Closed) }
+                        return self.show(Screen::Lobby)
+                    }
                     Do::Start => { p.start(); return self.show(Screen::Closed) }
                     _ => {}
                 }
@@ -143,6 +189,8 @@ impl Menu {
                     // Never below the number of people already here.
                     Do::Limit => s.limit = if s.limit as usize >= MAX_PLAYERS { (p.roster.len() as u8).max(2) } else { s.limit + 1 },
                     Do::Brother => s.friendly = !s.friendly,
+                    Do::Mode if !s.playing => s.versus = !s.versus,
+                    Do::Lives if !s.playing => s.lives = s.lives % 9 + 1,
                     _ => {}
                 }
                 p.change(s);
@@ -153,8 +201,8 @@ impl Menu {
     /// Rebuilds the screen, but only when what it shows has changed.
     unsafe fn draw(&mut self, play: Option<&Play>) {
         let fresh = self.joined.is_some_and(|t| t.elapsed() < Duration::from_secs(6));
-        let now = format!("{:?}{:?}{}{:?}{}{:?}", self.screen, matches!(self.screen, Screen::Stage | Screen::Load).then_some(self.sel), self.typed, self.note, fresh,
-            play.map(|p| (&p.code, &p.roster, p.settings, p.state))) + &screen_width().to_string();
+        let now = format!("{:?}{:?}{}{:?}{}{:?}", self.screen, matches!(self.screen, Screen::Stage | Screen::Load | Screen::Char).then_some(self.sel), self.typed, self.note, fresh,
+            play.map(|p| (&p.code, &p.roster, p.settings, p.state, p.me))) + &screen_width().to_string() + &self.look.to_string();
         let Some(at) = &self.at else { return };
         if now != self.drawn {
             self.drawn = now;
@@ -217,6 +265,15 @@ impl Menu {
                 rows(TOP + 150.0, &list);
                 c.picture([right(), 660.0, 1852.0, 1174.0], &picture(self.sel as u8 + 1), WHITE);
             }
+            Screen::Char => {
+                frame(TOP, 120.0 * CHOOSABLE as f32 + 400.0, "CHARACTER");
+                c.text(618.0, TOP + 150.0, "HOW YOU LOOK IN THE GAME", SMALL, WHITE, 780.0);
+                let list: Vec<_> = (0..CHOOSABLE).map(|i| {
+                    let n = CHARS[i as usize].name;
+                    b(&if i == self.look { format!("{n} (NOW)") } else { n.into() }, Do::Char(i))
+                }).collect();
+                rows(TOP + 230.0, &list);
+            }
             Screen::Load => {
                 const SHOWN: usize = 8;
                 frame(560.0, 1200.0, "LOAD SAVE");
@@ -245,7 +302,7 @@ impl Menu {
             Screen::Lobby => {
                 let p = play?;
                 let s = p.settings;
-                frame(560.0, if p.host { 1300.0 } else { 680.0 }, if p.host { "YOUR LOBBY" } else { "LOBBY" });
+                frame(560.0, if p.host { 1540.0 } else { 800.0 }, if p.host { "YOUR LOBBY" } else { "LOBBY" });
                 c.text(618.0, 700.0, "LOBBY CODE", SMALL, WHITE, 780.0);
                 c.text(618.0, 745.0, if p.code.is_empty() { "....." } else { &p.code }, 100, WHITE, 780.0);
                 let (status, color) = match p.state {
@@ -253,18 +310,26 @@ impl Menu {
                     State::Lost => ("CONNECTION LOST, RECONNECTING...", RED),
                     State::In if p.host => ("SHARE THIS CODE WITH FRIENDS", WHITE),
                     State::In if fresh => ("JOINED SUCCESSFULLY!", GREEN),
+                    State::In if !s.playing && s.result == Outcome::Brother => ("THE BROTHER WON THE ROUND!", GREEN),
+                    State::In if !s.playing && s.result == Outcome::Sisters => ("THE SISTERS WON THE ROUND!", GREEN),
                     State::In if s.playing => ("THE GAME HAS STARTED", WHITE),
                     State::In => ("WAITING FOR THE HOST TO START", WHITE),
                 };
                 c.text(618.0, 925.0, status, SMALL, color, 780.0);
                 let save = s.save.map_or("NEW GAME".into(), |l| short_date(String::from_utf8_lossy(&l).trim()));
                 let brother = if s.friendly { "FRIENDLY" } else { "NORMAL" };
+                let mode = if s.versus { "BROTHER VS SISTER" } else { "CO-OP" };
+                let look = format!("CHARACTER: {}", CHARS[self.look as usize].name);
                 if p.host {
+                    let enough = !s.versus || p.roster.iter().filter(|m| m.connected).count() >= 2;
                     rows(1030.0, &[
-                        ("START GAME".into(), Do::Start, p.state == State::In && !s.playing), b("SELECT STAGE", Do::PickStage), b("LOAD SAVE", Do::PickSave),
-                        b(&format!("MAX PLAYERS: {}", s.limit), Do::Limit), b(&format!("BROTHER: {brother}"), Do::Brother), b("LEAVE LOBBY", Do::Leave),
+                        ("START GAME".into(), Do::Start, p.state == State::In && !s.playing && enough), b("SELECT STAGE", Do::PickStage), b("LOAD SAVE", Do::PickSave),
+                        b(&look, Do::PickChar),
+                        (format!("MODE: {mode}"), Do::Mode, !s.playing),
+                        if s.versus { (format!("SISTER LIVES: {}", s.lives), Do::Lives, !s.playing) } else { b(&format!("BROTHER: {brother}"), Do::Brother) },
+                        b(&format!("MAX PLAYERS: {}", s.limit), Do::Limit), b("LEAVE LOBBY", Do::Leave),
                     ]);
-                } else { rows(1030.0, &[b("LEAVE LOBBY", Do::Leave)]) }
+                } else { rows(1030.0, &[b(&look, Do::PickChar), b("LEAVE LOBBY", Do::Leave)]) }
 
                 let x = right();
                 c.picture([x + 126.0, 400.0, 1600.0, 1014.0], &picture(s.stage), WHITE);
@@ -274,12 +339,17 @@ impl Menu {
                 for i in 0..s.limit as usize {
                     let y = 1670.0 + i as f32 * ROW;
                     let Some(m) = p.roster.get(i) else { c.text(x + 150.0, y, "EMPTY", TEXT, GREY, 800.0); continue };
-                    let tag = if !m.connected { "LOST" } else if m.slot == 0 { "HOST" } else if m.slot == p.me { "YOU" } else { "" };
+                    let left = s.left.get(m.slot as usize).copied().unwrap_or(0);
+                    let role = (s.versus && s.playing).then(|| if m.slot == s.hunter { "BROTHER".to_string() } else if left == 0 { "OUT".into() } else { format!("{left} LIVES") });
+                    let tag = if !m.connected { "LOST".into() } else if let Some(r) = role { r } else if m.slot == 0 { "HOST".into() } else if m.slot == p.me { "YOU".into() } else { String::new() };
+                    let tag = tag.as_str();
                     c.text(x + 150.0, y, &m.name, TEXT, if m.connected { WHITE } else { GREY }, 480.0);
                     if !tag.is_empty() { c.text(x + 660.0, y + 12.0, tag, SMALL, WHITE, 180.0); }
                 }
                 c.text(x + 1000.0, 1540.0, "SETTINGS", TEXT, WHITE, 650.0);
-                for (i, (k, v)) in [("SAVE", save), ("STAGE", s.stage.to_string()), ("MAX PLAYERS", s.limit.to_string()), ("BROTHER", brother.into())].iter().enumerate() {
+                let last = if s.versus { ("LIVES", s.lives.to_string()) } else { ("BROTHER", brother.into()) };
+                let mode = if s.versus { "VERSUS" } else { "CO-OP" };
+                for (i, (k, v)) in [("SAVE", save), ("STAGE", s.stage.to_string()), ("MODE", mode.into()), last].iter().enumerate() {
                     let y = 1670.0 + i as f32 * ROW;
                     c.text(x + 1000.0, y + 12.0, k, SMALL, WHITE, 380.0);
                     c.text(x + 1420.0, y, v, TEXT, WHITE, 320.0);
@@ -352,10 +422,31 @@ unsafe fn attach() -> Option<Attached> {
     }
     ue::array_insert_before(menu, "ButtonsMenuPause", settings, entry);
     log("menu entry added");
-    Some(Attached { menu: ue::Handle::new(menu)?, main, entry, entries: entries(menu), look, canvas, panel })
+    let start = menu.class().name_id() == classes.first().copied().unwrap_or(0);
+    let all = entries(menu);
+    Some(Attached { menu: ue::Handle::new(menu)?, main, entry, entries: all.clone(), look, canvas, panel, start, all, rows: None })
 }
 
 unsafe fn entries(menu: Obj) -> Vec<usize> { ue::array(menu, "ButtonsMenuPause") }
+
+/// During a session the game's own rows that would load or change the stage for one player only are hidden.
+/// The host keeps the stage rows in the pause menu, as everyone follows the host; in Brother vs Sister
+/// finishing the stage must mean winning, so they go too. `key` is (host, versus) in a session.
+unsafe fn rows(a: &mut Attached, key: Option<(bool, bool)>) {
+    let mut hide: Vec<&'static str> = vec![];
+    if key.is_some() { hide.push("BT_Load") }
+    if key.is_some() && a.start { hide.push("BT_Continue") }
+    if key.is_some_and(|(host, versus)| a.start || !host || versus) { hide.extend(STAGE_ROWS) }
+    let mut gone = vec![];
+    for n in ["BT_Load", "BT_Continue"].into_iter().chain(STAGE_ROWS) {
+        let Some(w) = a.menu.obj.get::<usize>(n).filter(|w| *w != 0).map(Obj) else { continue };
+        // Collapsed or visible.
+        w.call("SetVisibility", &[("InVisibility", &[if hide.contains(&n) { 1 } else { 0 }])]);
+        if hide.contains(&n) { gone.push(w.0) }
+    }
+    let keep: Vec<usize> = a.all.iter().copied().filter(|w| !gone.contains(w)).collect();
+    if ue::array_set(a.menu.obj, "ButtonsMenuPause", &keep).is_some() { a.entries = keep }
+}
 
 type SlotValues = ([f32; 4], [u8; 8], u8, u8);
 unsafe fn slot_values(s: Obj) -> SlotValues {
